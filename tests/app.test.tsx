@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { EditorState } from '@codemirror/state';
 import { EditorView } from '@codemirror/view';
 import { App } from '../src/App';
 import { CommandPalette } from '../src/components/CommandPalette';
@@ -175,8 +176,8 @@ describe('Revise App end-to-end UI integration', () => {
   });
 
   it('offers Preview when the editor throws and preserves the document', async () => {
-    mockBoot([paper('one', 'First Paper')]);
-    const fail = vi.spyOn(EditorView.prototype, 'dispatch').mockImplementation(() => {
+    mockBoot([paper('broken-editor', 'First Paper')]);
+    const fail = vi.spyOn(EditorState, 'create').mockImplementation(() => {
       throw new Error('Broken editor');
     });
     render(<App />, { onCaughtError: () => {} });
