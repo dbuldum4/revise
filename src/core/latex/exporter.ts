@@ -13,6 +13,7 @@ import {
   type ParsedDocument,
 } from '../parser';
 import { ML_PREAMBLE_MACRO_DEFS } from '../utils/katex';
+import { resolveFigureWidthLatex } from '../utils/figureWidth';
 
 export interface LatexExportOptions {
   columns: 1 | 2;
@@ -157,13 +158,7 @@ function renderInlinesToLatex(nodes: InlineNode[], parsed: ParsedDocument): stri
 }
 
 function widthToLatex(width?: string): string {
-  if (!width) return '0.85\\linewidth';
-  const pct = width.match(/^([0-9.]+)%$/);
-  if (pct) {
-    const frac = Math.min(1, Math.max(0.1, Number(pct[1]) / 100));
-    return `${frac.toFixed(2)}\\linewidth`;
-  }
-  return width.startsWith('\\') || width.includes('\\') ? width : `${width}\\linewidth`;
+  return resolveFigureWidthLatex(width);
 }
 
 function renderBlocksToLatex(

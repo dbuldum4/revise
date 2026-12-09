@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo } from 'react';
 import { ArrowLeft, Download, Printer, SunMedium } from 'lucide-react';
 import type { BibEntry, LocalAsset, PaperDocument } from '../types/document';
 import {
@@ -12,6 +12,8 @@ interface PaperPreviewProps {
   document: PaperDocument;
   bibEntries: BibEntry[];
   assets: LocalAsset[];
+  columns: 1 | 2;
+  onChangeColumns: (cols: 1 | 2) => void;
   resolvedDark: boolean;
   alwaysLightPaper: boolean;
   onToggleAlwaysLightPaper: () => void;
@@ -24,6 +26,8 @@ export const PaperPreview: React.FC<PaperPreviewProps> = ({
   document: doc,
   bibEntries,
   assets,
+  columns,
+  onChangeColumns,
   resolvedDark,
   alwaysLightPaper,
   onToggleAlwaysLightPaper,
@@ -31,7 +35,6 @@ export const PaperPreview: React.FC<PaperPreviewProps> = ({
   onOpenExport,
   onPrintPdf,
 }) => {
-  const [columns, setColumns] = useState<1 | 2>(1);
   const parsed = useMemo(() => parseAcademicMarkdown(doc.body), [doc.body]);
   const bibMap = useMemo(() => new Map(bibEntries.map((b) => [b.key, b])), [bibEntries]);
   const assetMap = useMemo(
@@ -93,7 +96,7 @@ export const PaperPreview: React.FC<PaperPreviewProps> = ({
               role="tab"
               aria-selected={columns === 1}
               className={`ghost-seg-btn${columns === 1 ? ' is-active' : ''}`}
-              onClick={() => setColumns(1)}
+              onClick={() => onChangeColumns(1)}
             >
               1-Col
             </button>
@@ -102,7 +105,7 @@ export const PaperPreview: React.FC<PaperPreviewProps> = ({
               role="tab"
               aria-selected={columns === 2}
               className={`ghost-seg-btn${columns === 2 ? ' is-active' : ''}`}
-              onClick={() => setColumns(2)}
+              onClick={() => onChangeColumns(2)}
             >
               2-Col
             </button>

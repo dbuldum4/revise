@@ -16,6 +16,7 @@ import { isLocalStorageAvailable, recoveryMirror } from './recoveryMirror';
 export const DEFAULT_PREFERENCES: AppPreferences = {
   colorScheme: 'system',
   previewAlwaysLightPaper: false,
+  previewColumns: 1,
   fontSizePx: 18,
   autoSnapshotMinutes: 5,
 };

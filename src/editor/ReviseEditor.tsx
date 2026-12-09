@@ -251,7 +251,8 @@ export const ReviseEditor = React.forwardRef<ReviseEditorHandle, ReviseEditorPro
         className="revise-zen-canvas"
         style={{ ['--editor-font-size' as string]: `${fontSizePx}px` }}
         onClick={(e) => {
-          if (e.target === e.currentTarget) {
+          const target = e.target as HTMLElement;
+          if (target === e.currentTarget || target.classList.contains('revise-zen-column')) {
             viewRef.current?.focus();
           }
         }}

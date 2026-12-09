@@ -1,4 +1,5 @@
-import React, { useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import type { BibEntry, LocalAsset } from '../types/document';
 import {
   formatInlineCitation,
@@ -8,6 +9,7 @@ import {
   type ParsedDocument,
 } from '../core/parser';
 import { renderKatex } from '../core/utils/katex';
+import { resolveFigureWidthCss } from '../core/utils/figureWidth';
 
 interface PreviewRendererProps {
   parsed: ParsedDocument;
@@ -93,15 +95,14 @@ const BlockView: React.FC<BlockViewProps> = ({
 
     case 'mathBlock': {
       const { html } = renderKatex(block.tex, true);
+      const hasNumber = !block.unnumbered && block.number !== undefined;
       return (
         <div
           id={block.label ? `preview-${block.label}` : undefined}
-          className="pv-math-block"
+          className={`pv-math-block${hasNumber ? ' has-eq-number' : ''}`}
         >
           <div className="pv-math-formula" dangerouslySetInnerHTML={{ __html: html }} />
-          {!block.unnumbered && block.number !== undefined && (
-            <span className="pv-math-number">({block.number})</span>
-          )}
+          {hasNumber && <span className="pv-math-number">({block.number})</span>}
         </div>
       );
     }
@@ -140,13 +141,14 @@ const BlockView: React.FC<BlockViewProps> = ({
       const url =
         asset?.dataUrl ||
         (block.src.startsWith('data:') || block.src.startsWith('blob:') ? block.src : undefined);
+      const cssWidth = resolveFigureWidthCss(block.width);
       return (
         <figure id={block.label ? `preview-${block.label}` : undefined} className="pv-figure">
           {url ? (
             <img
               src={url}
               alt={block.alt}
-              style={block.width && block.width.endsWith('%') ? { maxWidth: block.width } : undefined}
+              style={cssWidth ? { width: cssWidth } : undefined}
             />
           ) : (
             <div className="pv-figure-missing">
@@ -166,9 +168,13 @@ const BlockView: React.FC<BlockViewProps> = ({
       );
     }
 
-    case 'table':
+    case 'table': {
+      const isWideTable = block.headers.length >= 5;
       return (
-        <div id={block.label ? `preview-${block.label}` : undefined} className="pv-table-wrap">
+        <div
+          id={block.label ? `preview-${block.label}` : undefined}
+          className={`pv-table-wrap${isWideTable ? ' is-wide-table' : ''}`}
+        >
           {block.caption && (
             <div className="pv-table-caption">
               <strong>Table {block.number}:</strong>{' '}
@@ -180,40 +186,43 @@ const BlockView: React.FC<BlockViewProps> = ({
               />
             </div>
           )}
-          <table className="pv-booktabs">
-            <thead>
-              <tr>
-                {block.headers.map((cell, idx) => (
-                  <th key={idx} style={{ textAlign: block.alignments[idx] || 'left' }}>
-                    <InlineList
-                      nodes={cell}
-                      parsed={parsed}
-                      bibMap={bibMap}
-                      bibliographyStyle={bibliographyStyle}
-                    />
-                  </th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {block.rows.map((row, rIdx) => (
-                <tr key={rIdx}>
-                  {row.map((cell, cIdx) => (
-                    <td key={cIdx} style={{ textAlign: block.alignments[cIdx] || 'left' }}>
+          <div className="pv-table-scroll">
+            <table className="pv-booktabs">
+              <thead>
+                <tr>
+                  {block.headers.map((cell, idx) => (
+                    <th key={idx} style={{ textAlign: block.alignments[idx] || 'left' }}>
                       <InlineList
                         nodes={cell}
                         parsed={parsed}
                         bibMap={bibMap}
                         bibliographyStyle={bibliographyStyle}
                       />
-                    </td>
+                    </th>
                   ))}
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {block.rows.map((row, rIdx) => (
+                  <tr key={rIdx}>
+                    {row.map((cell, cIdx) => (
+                      <td key={cIdx} style={{ textAlign: block.alignments[cIdx] || 'left' }}>
+                        <InlineList
+                          nodes={cell}
+                          parsed={parsed}
+                          bibMap={bibMap}
+                          bibliographyStyle={bibliographyStyle}
+                        />
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </div>
       );
+    }
 
     case 'codeBlock':
       return (
@@ -403,28 +412,108 @@ const FootnoteInlineMarker: React.FC<{
   bibliographyStyle: 'authoryear' | 'numeric';
 }> = ({ number, rawId, childrenNodes, parsed, bibMap, bibliographyStyle }) => {
   const [open, setOpen] = useState(false);
+  const [popoverStyle, setPopoverStyle] = useState<React.CSSProperties | null>(null);
+  const buttonRef = useRef<HTMLButtonElement | null>(null);
+  const popoverRef = useRef<HTMLSpanElement | null>(null);
+
+  useLayoutEffect(() => {
+    if (!open || !buttonRef.current) {
+      setPopoverStyle(null);
+      return;
+    }
+
+    const margin = 12;
+    const viewportW = window.innerWidth || 800;
+    const viewportH = window.innerHeight || 600;
+    const maxW = Math.min(280, Math.max(160, viewportW - margin * 2));
+    const rect = buttonRef.current.getBoundingClientRect();
+    const measuredW = popoverRef.current?.offsetWidth || maxW;
+    const width = Math.min(measuredW, maxW);
+
+    const centeredLeft = rect.left + rect.width / 2 - width / 2;
+    const left = Math.min(Math.max(margin, centeredLeft), Math.max(margin, viewportW - width - margin));
+
+    const placeBelow = rect.top < 140 && viewportH - rect.bottom > rect.top;
+    if (placeBelow) {
+      setPopoverStyle({
+        position: 'fixed',
+        left: `${left}px`,
+        top: `${rect.bottom + 8}px`,
+        width: `${maxW}px`,
+      });
+    } else {
+      setPopoverStyle({
+        position: 'fixed',
+        left: `${left}px`,
+        bottom: `${Math.max(margin, viewportH - rect.top + 8)}px`,
+        width: `${maxW}px`,
+      });
+    }
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+
+    const close = () => setOpen(false);
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (
+        target &&
+        (buttonRef.current?.contains(target) || popoverRef.current?.contains(target))
+      ) {
+        return;
+      }
+      setOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false);
+    };
+
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('resize', close);
+    window.addEventListener('scroll', close, true);
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('resize', close);
+      window.removeEventListener('scroll', close, true);
+    };
+  }, [open]);
+
+  const popoverNode =
+    open && childrenNodes ? (
+      <span
+        ref={popoverRef}
+        className="pv-footnote-popover"
+        role="tooltip"
+        style={popoverStyle ?? undefined}
+      >
+        <span className="pv-footnote-popover-num">{number}.</span>{' '}
+        <InlineList
+          nodes={childrenNodes}
+          parsed={parsed}
+          bibMap={bibMap}
+          bibliographyStyle={bibliographyStyle}
+        />
+      </span>
+    ) : null;
 
   return (
     <span className="pv-footnote-anchor">
       <button
+        ref={buttonRef}
         type="button"
         className="pv-footnote-sup"
         onClick={() => setOpen((v) => !v)}
         aria-label={`Footnote ${number ?? rawId}`}
+        aria-expanded={open}
       >
         {number ?? '?'}
       </button>
-      {open && childrenNodes && (
-        <span className="pv-footnote-popover" role="tooltip">
-          <span className="pv-footnote-popover-num">{number}.</span>{' '}
-          <InlineList
-            nodes={childrenNodes}
-            parsed={parsed}
-            bibMap={bibMap}
-            bibliographyStyle={bibliographyStyle}
-          />
-        </span>
-      )}
+      {popoverNode && typeof document !== 'undefined'
+        ? createPortal(popoverNode, document.body)
+        : popoverNode}
     </span>
   );
 };

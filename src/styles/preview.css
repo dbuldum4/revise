@@ -6,6 +6,8 @@
   display: flex;
   flex-direction: column;
   height: 100%;
+  width: 100%;
+  min-width: 0;
   background: var(--surface-desk);
 }
 
@@ -13,6 +15,8 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
   padding: 10px 18px;
   background: var(--surface-toolbar);
   backdrop-filter: blur(18px);
@@ -33,7 +37,11 @@
 .preview-floating-actions {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   gap: 6px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .ghost-segmented {
@@ -64,8 +72,11 @@
 
 .preview-stage {
   flex: 1;
+  min-height: 0;
+  width: 100%;
   overflow-y: auto;
-  padding: 32px 24px 72px;
+  overflow-x: hidden;
+  padding: clamp(16px, 3vw, 32px) clamp(12px, 3vw, 24px) 72px;
 }
 
 .preview-stage.force-light-paper {
@@ -82,6 +93,7 @@
 .academic-paper-sheet {
   width: 100%;
   max-width: 816px;
+  min-width: 0;
   min-height: 1056px;
   margin: 0 auto;
   background: var(--paper-bg);
@@ -89,14 +101,15 @@
   border-radius: 3px;
   border: 1px solid var(--border-subtle);
   box-shadow: var(--shadow-paper);
-  padding: 64px 96px 80px;
+  padding: clamp(28px, 6vw, 64px) clamp(20px, 9vw, 96px) clamp(40px, 7vw, 80px);
   font-family: var(--font-latex);
   font-size: 14.5px;
   line-height: 1.54;
+  overflow-wrap: break-word;
 }
 
 .academic-paper-sheet.is-two-col {
-  padding: 48px 56px 64px;
+  padding: clamp(24px, 5vw, 48px) clamp(18px, 5.5vw, 56px) clamp(36px, 6vw, 64px);
   font-size: 13px;
   line-height: 1.46;
 }
@@ -125,6 +138,7 @@
   line-height: 1.24;
   font-weight: 700;
   color: var(--paper-ink-strong);
+  overflow-wrap: break-word;
 }
 
 .sheet-authors {
@@ -138,6 +152,7 @@
 .sheet-author-card {
   text-align: center;
   min-width: 140px;
+  max-width: 100%;
 }
 
 .sheet-author-name {
@@ -155,6 +170,7 @@
   font-family: var(--font-mono);
   font-size: 0.8em;
   color: var(--paper-ink-muted);
+  overflow-wrap: anywhere;
 }
 
 .sheet-date {
@@ -163,13 +179,19 @@
   color: var(--paper-ink-muted);
 }
 
+.sheet-body,
+.preview-blocks {
+  min-width: 0;
+}
+
 .sheet-two-columns {
   column-count: 2;
+  column-width: 240px;
   column-gap: 26px;
 }
 
 .sheet-abstract {
-  margin: 0 28px 24px;
+  margin: 0 clamp(0px, 3vw, 28px) 24px;
 }
 
 .sheet-two-columns .sheet-abstract {
@@ -181,6 +203,7 @@
   font-weight: 700;
   text-align: center;
   margin: 0 0 8px;
+  break-after: avoid;
 }
 
 .sheet-abstract p {
@@ -223,29 +246,58 @@
   margin: 0 0 0.78em;
   text-align: justify;
   hyphens: auto;
+  overflow-wrap: break-word;
 }
 
 .pv-math-block {
-  position: relative;
   display: flex;
   align-items: center;
-  justify-content: center;
+  gap: 10px;
   margin: 1em 0;
-  padding: 2px 38px;
-  overflow-x: auto;
+  max-width: 100%;
+  min-width: 0;
   break-inside: avoid;
 }
 
+.pv-math-block.has-eq-number {
+  padding-left: 2.4em;
+}
+
+.sheet-two-columns .pv-math-block.has-eq-number {
+  padding-left: 0;
+}
+
+.pv-math-formula {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 4px 2px;
+}
+
+.pv-math-formula .katex-display {
+  margin: 0;
+  width: max-content;
+  min-width: 100%;
+  text-align: center;
+}
+
 .pv-math-number {
-  position: absolute;
-  right: 0;
+  flex: 0 0 auto;
   font-size: 0.92em;
   color: var(--paper-ink-muted);
+  white-space: nowrap;
 }
 
 .pv-directive {
   margin: 1em 0;
+  min-width: 0;
   break-inside: avoid;
+}
+
+.pv-directive.pv-dir-proof {
+  break-inside: auto;
 }
 
 .pv-directive.is-italic-env .pv-directive-body {
@@ -277,7 +329,18 @@
 
 .pv-table-wrap {
   margin: 1.3em 0;
+  max-width: 100%;
+  min-width: 0;
   break-inside: avoid;
+}
+
+.sheet-two-columns .pv-table-wrap.is-wide-table {
+  column-span: all;
+}
+
+.pv-table-scroll {
+  width: 100%;
+  max-width: 100%;
   overflow-x: auto;
 }
 
@@ -305,9 +368,19 @@
   padding: 5px 8px;
 }
 
+.is-two-col .pv-booktabs {
+  font-size: 0.86em;
+}
+
+.is-two-col .pv-booktabs thead th,
+.is-two-col .pv-booktabs tbody td {
+  padding: 5px 6px;
+}
+
 .pv-figure {
   margin: 1.2em 0;
   text-align: center;
+  max-width: 100%;
   break-inside: avoid;
 }
 
@@ -350,18 +423,21 @@
   border: 1px solid var(--border-subtle);
   border-radius: 5px;
   padding: 10px 12px;
+  max-width: 100%;
   overflow-x: auto;
 }
 
 .pv-inline-code {
   font-family: var(--font-mono);
   font-size: 0.88em;
+  overflow-wrap: anywhere;
 }
 
 .pv-link,
 .pv-ref {
   color: var(--accent);
   text-decoration: none;
+  overflow-wrap: anywhere;
 }
 
 .pv-citation {
@@ -386,11 +462,11 @@
 }
 
 .pv-footnote-popover {
-  position: absolute;
-  bottom: calc(100% + 6px);
-  left: 50%;
-  transform: translateX(-50%);
+  position: fixed;
   width: 280px;
+  max-width: calc(100vw - 24px);
+  max-height: min(45dvh, 280px);
+  overflow-y: auto;
   padding: 10px 12px;
   border-radius: 9px;
   background: var(--surface-popover);
@@ -401,7 +477,8 @@
   font-size: 12px;
   line-height: 1.48;
   text-align: left;
-  z-index: 30;
+  overflow-wrap: break-word;
+  z-index: 120;
 }
 
 .pv-footnote-popover-num {
@@ -435,6 +512,7 @@
   font-size: 1.12em;
   font-weight: 700;
   margin: 0 0 10px;
+  break-after: avoid;
 }
 
 .pv-ref-list {
@@ -442,6 +520,7 @@
   padding-left: 1.4em;
   font-size: 0.9em;
   line-height: 1.46;
+  overflow-wrap: break-word;
 }
 
 .pv-ref-list.is-numeric {
@@ -451,6 +530,20 @@
 
 .pv-ref-list li {
   margin-bottom: 6px;
+}
+
+@media screen and (max-width: 640px) {
+  .preview-floating-bar {
+    padding: 8px 12px;
+  }
+
+  .academic-paper-sheet {
+    min-height: auto;
+  }
+
+  .pv-math-block.has-eq-number {
+    padding-left: 0;
+  }
 }
 
 @media print {
@@ -466,6 +559,7 @@
   .paper-preview-shell,
   .preview-stage {
     height: auto !important;
+    width: auto !important;
     overflow: visible !important;
     background: #ffffff !important;
   }
@@ -481,11 +575,24 @@
   .academic-paper-sheet {
     box-shadow: none !important;
     border: none !important;
+    border-radius: 0 !important;
     padding: 0 !important;
     margin: 0 !important;
+    width: 100% !important;
     max-width: none !important;
     min-height: auto !important;
     background: #ffffff !important;
     color: #000000 !important;
+  }
+
+  .pv-math-formula,
+  .pv-table-scroll,
+  .pv-code-block {
+    overflow: visible !important;
+  }
+
+  .pv-code-block {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
   }
 }

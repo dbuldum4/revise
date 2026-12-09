@@ -773,6 +773,8 @@ export const App: React.FC = () => {
           document={activeDoc}
           bibEntries={bibEntries}
           assets={assets}
+          columns={prefs.previewColumns}
+          onChangeColumns={(cols) => updatePrefs({ previewColumns: cols })}
           resolvedDark={resolvedDark}
           alwaysLightPaper={prefs.previewAlwaysLightPaper}
           onToggleAlwaysLightPaper={() =>
@@ -818,6 +820,7 @@ export const App: React.FC = () => {
         <ExportModal
           document={activeDoc}
           assets={assets}
+          initialColumns={prefs.previewColumns}
           onClose={() => setExportOpen(false)}
           onPrintPdf={() => void handlePrintPdf()}
           onNotify={notify}
