@@ -152,18 +152,18 @@ export const StorageModal: React.FC<StorageModalProps> = ({
             <div style={{ display: 'flex', gap: 8, marginTop: 4, flexWrap: 'wrap' }}>
               {health.diskFolder.available && !health.diskFolder.connected && (
                 <>
-                  <button type="button" className="btn-accent btn-xs" onClick={onConnectFolder}>
+                  <button type="button" className="btn-accent btn-xs" onClick={onConnectFolder} disabled={restoring}>
                     <FolderOpen size={12} /> Connect Local Folder
                   </button>
                   {health.diskFolder.status === 'degraded' && (
-                    <button type="button" className="btn-subtle btn-xs" onClick={onReconnectFolder}>
+                    <button type="button" className="btn-subtle btn-xs" onClick={onReconnectFolder} disabled={restoring}>
                       <RefreshCw size={12} /> Reconnect &quot;{health.diskFolder.folderName}&quot;
                     </button>
                   )}
                 </>
               )}
               {health.diskFolder.connected && (
-                <button type="button" className="btn-subtle btn-xs" onClick={onDisconnectFolder}>
+                <button type="button" className="btn-subtle btn-xs" onClick={onDisconnectFolder} disabled={restoring}>
                   Disconnect Folder
                 </button>
               )}
@@ -186,7 +186,7 @@ export const StorageModal: React.FC<StorageModalProps> = ({
               Export your documents (as plain .md + .bib), figures, and snapshots into one self-contained local archive.
             </div>
             <div style={{ display: 'flex', gap: 8, marginTop: 4, flexWrap: 'wrap' }}>
-              <button type="button" className="btn-subtle btn-xs" onClick={onExportVault}>
+              <button type="button" className="btn-subtle btn-xs" onClick={onExportVault} disabled={restoring}>
                 <Archive size={12} /> Export Vault (.zip)
               </button>
               <button

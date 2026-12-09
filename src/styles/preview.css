@@ -415,6 +415,12 @@
   padding-left: 1.55em;
 }
 
+.pv-inline-image {
+  max-width: 100%;
+  height: auto;
+  vertical-align: middle;
+}
+
 .pv-blockquote {
   margin: 0.9em 0;
   padding: 4px 14px;
@@ -626,6 +632,7 @@
   }
 
   .pv-math-formula {
+    container-type: inline-size;
     overflow: visible !important;
     padding: 2px 0 !important;
   }
@@ -636,12 +643,17 @@
   }
 
   .pv-math-formula .katex {
-    font-size: 0.92em;
-    white-space: normal;
+    font-size: min(0.92em, calc(100cqw / var(--math-print-width, 1)));
+    white-space: nowrap;
   }
 
   .is-two-col .pv-math-formula .katex {
-    font-size: 0.82em;
+    font-size: min(0.82em, calc(100cqw / var(--math-print-width, 1)));
+  }
+
+  .pv-math-formula .katex-error,
+  .pv-math-formula .katex-error-fallback {
+    overflow-wrap: anywhere;
   }
 
   .pv-table-scroll {

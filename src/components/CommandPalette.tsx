@@ -42,6 +42,8 @@ export function useModalFocus(onClose: () => void) {
 
   const onKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
     if (event.key === 'Escape') {
+      // An open native picker owns Escape. Its popup state isn't exposed consistently.
+      if (event.defaultPrevented || event.target instanceof HTMLSelectElement) return;
       event.preventDefault();
       event.stopPropagation();
       onClose();

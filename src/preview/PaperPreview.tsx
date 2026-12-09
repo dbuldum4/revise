@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react';
+import React, { useEffect, useMemo, useRef } from 'react';
 import { ArrowLeft, Download, Printer, SunMedium } from 'lucide-react';
 import type { BibEntry, LocalAsset, PaperDocument } from '../types/document';
 import {
@@ -6,7 +6,7 @@ import {
   parseAcademicMarkdown,
   parseInlines,
 } from '../core/parser';
-import { InlineList, PreviewRenderer } from './PreviewRenderer';
+import { InlineList, PreviewAssets, PreviewRenderer } from './PreviewRenderer';
 
 interface PaperPreviewProps {
   document: PaperDocument;
@@ -18,8 +18,32 @@ interface PaperPreviewProps {
   alwaysLightPaper: boolean;
   onToggleAlwaysLightPaper: () => void;
   onBackToWrite: () => void;
-  onOpenExport: () => void;
+  onOpenExport: (trigger: HTMLButtonElement) => void;
   onPrintPdf: () => void;
+}
+
+export function fitPrintEquations(sheet: HTMLElement) {
+  for (const formula of sheet.querySelectorAll<HTMLElement>('.pv-math-formula')) {
+    const html = formula.querySelector('.katex-display > .katex > .katex-html');
+    if (!html?.parentElement) continue;
+    const fontSize = parseFloat(getComputedStyle(html.parentElement).fontSize);
+    if (!(fontSize > 0)) continue;
+
+    let left = Infinity;
+    let right = -Infinity;
+    let tagWidth = 0;
+    for (const part of html.children) {
+      const bounds = part.getBoundingClientRect();
+      if (part.classList.contains('tag')) tagWidth = bounds.width;
+      else {
+        left = Math.min(left, bounds.left);
+        right = Math.max(right, bounds.right);
+      }
+    }
+    // Reserve space on both sides for KaTeX tags without moving the centered equation.
+    const widthInEm = (right - left + 2 * tagWidth) / fontSize;
+    if (widthInEm > 0) formula.style.setProperty('--math-print-width', String(widthInEm + 0.1));
+  }
 }
 
 export const PaperPreview: React.FC<PaperPreviewProps> = ({
@@ -35,6 +59,7 @@ export const PaperPreview: React.FC<PaperPreviewProps> = ({
   onOpenExport,
   onPrintPdf,
 }) => {
+  const sheetRef = useRef<HTMLElement>(null);
   const { parsed, abstractInlineNodes } = useMemo(() => {
     const body = parseAcademicMarkdown(doc.body);
     const abstract = {
@@ -79,6 +104,14 @@ export const PaperPreview: React.FC<PaperPreviewProps> = ({
 
   const bibStyle = doc.metadata.bibliographyStyle || 'authoryear';
   const effectiveTitle = parsed.documentTitle || doc.metadata.title;
+
+  useEffect(() => {
+    const preparePrint = () => {
+      if (sheetRef.current) fitPrintEquations(sheetRef.current);
+    };
+    window.addEventListener('beforeprint', preparePrint);
+    return () => window.removeEventListener('beforeprint', preparePrint);
+  }, []);
 
   const citedEntries = useMemo(() => {
     const entries: Array<{ entry: BibEntry; number: number }> = [];
@@ -136,7 +169,11 @@ export const PaperPreview: React.FC<PaperPreviewProps> = ({
             <span>PDF</span>
           </button>
 
-          <button type="button" className="ghost-btn is-primary" onClick={onOpenExport}>
+          <button
+            type="button"
+            className="ghost-btn is-primary"
+            onClick={(event) => onOpenExport(event.currentTarget)}
+          >
             <Download size={14} />
             <span>Export</span>
           </button>
@@ -144,7 +181,7 @@ export const PaperPreview: React.FC<PaperPreviewProps> = ({
       </div>
 
       <div className={`preview-stage${alwaysLightPaper ? ' force-light-paper' : ''}`}>
-        <article className={`academic-paper-sheet${columns === 2 ? ' is-two-col' : ''}`}>
+        <article ref={sheetRef} className={`academic-paper-sheet${columns === 2 ? ' is-two-col' : ''}`}>
           <header className="sheet-title-block">
             <div className="title-rule-thick" />
             <h1 className="sheet-title">{effectiveTitle}</h1>
@@ -170,49 +207,50 @@ export const PaperPreview: React.FC<PaperPreviewProps> = ({
           </header>
 
           <div className={`sheet-body${columns === 2 ? ' sheet-two-columns' : ''}`}>
-            {doc.metadata.abstract && (
-              <section className="sheet-abstract">
-                <h2 className="sheet-abstract-heading">Abstract</h2>
-                <p>
-                  <InlineList
-                    nodes={abstractInlineNodes}
-                    parsed={parsed}
-                    bibMap={bibMap}
-                    bibliographyStyle={bibStyle}
-                  />
-                </p>
-              </section>
-            )}
+            <PreviewAssets.Provider value={assetMap}>
+              {doc.metadata.abstract && (
+                <section className="sheet-abstract">
+                  <h2 className="sheet-abstract-heading">Abstract</h2>
+                  <p>
+                    <InlineList
+                      nodes={abstractInlineNodes}
+                      parsed={parsed}
+                      bibMap={bibMap}
+                      bibliographyStyle={bibStyle}
+                    />
+                  </p>
+                </section>
+              )}
 
-            <PreviewRenderer
-              parsed={parsed}
-              bibMap={bibMap}
-              bibliographyStyle={bibStyle}
-              assets={assetMap}
-            />
+              <PreviewRenderer
+                parsed={parsed}
+                bibMap={bibMap}
+                bibliographyStyle={bibStyle}
+                assets={assetMap}
+              />
 
-            {parsed.footnoteOrder.length > 0 && (
-              <section className="pv-footnotes-section">
-                <div className="pv-footnote-rule" />
-                <ol className="pv-footnote-list">
-                  {parsed.footnoteOrder.map((id) => {
-                    const fn = parsed.footnotes.get(id);
-                    if (!fn) return null;
-                    return (
-                      <li key={id} value={fn.number}>
-                        <InlineList
-                          nodes={fn.children}
-                          parsed={parsed}
-                          bibMap={bibMap}
-                          bibliographyStyle={bibStyle}
-                        />
-                      </li>
-                    );
-                  })}
-                </ol>
-              </section>
-            )}
-
+              {parsed.footnoteOrder.length > 0 && (
+                <section className="pv-footnotes-section">
+                  <div className="pv-footnote-rule" />
+                  <ol className="pv-footnote-list">
+                    {parsed.footnoteOrder.map((id) => {
+                      const fn = parsed.footnotes.get(id);
+                      if (!fn) return null;
+                      return (
+                        <li key={id} value={fn.number}>
+                          <InlineList
+                            nodes={fn.children}
+                            parsed={parsed}
+                            bibMap={bibMap}
+                            bibliographyStyle={bibStyle}
+                          />
+                        </li>
+                      );
+                    })}
+                  </ol>
+                </section>
+              )}
+            </PreviewAssets.Provider>
             {citedEntries.length > 0 && (
               <section id="preview-references" className="pv-references">
                 <h2 className="pv-references-heading">References</h2>

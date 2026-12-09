@@ -1,13 +1,17 @@
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { EditorView } from '@codemirror/view';
 import { App } from '../src/App';
 import { CommandPalette } from '../src/components/CommandPalette';
 import { ExportModal } from '../src/components/ExportModal';
-import { parseAcademicMarkdown, parseBibtex } from '../src/core/parser';
+import { parseAcademicMarkdown, parseBibtex, type InlineNode } from '../src/core/parser';
 import { createStarterDocuments } from '../src/core/samples/starterPapers';
 import { DEFAULT_PREFERENCES, idbStore, storageManager } from '../src/core/storage';
 import * as download from '../src/core/utils/download';
+import * as previewModule from '../src/preview/PaperPreview';
 import { PaperPreview } from '../src/preview/PaperPreview';
 import { PreviewRenderer } from '../src/preview/PreviewRenderer';
 import type { DocumentSnapshot, LocalAsset, PaperDocument } from '../src/types/document';
@@ -140,16 +144,107 @@ describe('Revise App end-to-end UI integration', () => {
     expect(editor().state.doc.toString()).toContain('First Paper');
   });
 
-  it('offers recovery when a preview surface throws during render', async () => {
+  it('normalizes malformed author and keyword metadata for Preview, details and export', async () => {
     const doc = paper('one', 'First Paper');
-    mockBoot([{ ...doc, metadata: { ...doc.metadata, authors: null as never } }]);
+    mockBoot([{ ...doc, metadata: { ...doc.metadata, authors: null as never, keywords: {} as never } }]);
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Preview' }));
+    expect(screen.getByRole('heading', { name: 'First Paper' })).toBeTruthy();
+    runCommand('Document Details');
+    expect(screen.getByRole('dialog', { name: 'Document Details' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Export' }));
+    expect(screen.getByRole('dialog', { name: 'Export Document' })).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('lets the user retry a broken preview once and return to Write', async () => {
+    const doc = paper('one', 'First Paper');
+    mockBoot([doc]);
+    const fail = vi.spyOn(previewModule, 'PaperPreview').mockImplementation(() => {
+      throw new Error('Broken preview');
+    });
     render(<App />, { onCaughtError: () => {} });
     fireEvent.click(await screen.findByRole('button', { name: 'Preview' }));
-    const recovery = within(screen.getByRole('alert'));
-    expect(recovery.getByText('Could not render the preview.')).toBeTruthy();
-    expect(recovery.getByRole('button', { name: 'Try again' })).toBeTruthy();
-    fireEvent.click(recovery.getByRole('button', { name: 'Back to Write' }));
+    expect(screen.getByRole('alert').textContent).toContain('Could not render the preview');
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
+    fail.mockRestore();
+    fireEvent.click(screen.getByRole('button', { name: 'Back to Write' }));
     expect(editor().state.doc.toString()).toBe(doc.body);
+  });
+
+  it('offers Preview when the editor throws and preserves the document', async () => {
+    mockBoot([paper('one', 'First Paper')]);
+    const fail = vi.spyOn(EditorView.prototype, 'dispatch').mockImplementation(() => {
+      throw new Error('Broken editor');
+    });
+    render(<App />, { onCaughtError: () => {} });
+    const fallback = within(await screen.findByRole('alert'));
+    expect(fallback.getByText('Could not render the editor.')).toBeTruthy();
+    fireEvent.click(fallback.getByRole('button', { name: 'Open Preview' }));
+    expect(screen.getByRole('heading', { name: 'First Paper' })).toBeTruthy();
+    fail.mockRestore();
+    fireEvent.click(screen.getByRole('button', { name: 'Write' }));
+    expect(editor().state.doc.toString()).toContain('Draft text.');
+  });
+
+  it('keeps the workspace open when a modal fails to render', async () => {
+    const doc = paper('one', 'First Paper');
+    mockBoot([doc]);
+    vi.spyOn(storageManager, 'listSnapshots')
+      .mockResolvedValue([{ ...snapshot(doc, 'Bad checkpoint'), label: {} as never }]);
+    render(<App />, { onCaughtError: () => {} });
+    const more = await screen.findByRole('button', { name: 'More Options' });
+    fireEvent.click(openMore().getByRole('button', { name: /Document Details/ }));
+    fireEvent.click(await screen.findByRole('tab', { name: 'Snapshots (1)' }));
+    const recovery = within(screen.getByRole('dialog', { name: 'Document Details' }));
+    expect(recovery.getByRole('alert').textContent).toContain('Could not open document details');
+    fireEvent.keyDown(recovery.getByRole('button', { name: 'Close' }), { key: 'Escape' });
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(document.activeElement).toBe(more);
+    expect(editor().state.doc.toString()).toBe(doc.body);
+  });
+
+  it('can restart the app shell after an unexpected root render failure', async () => {
+    mockBoot([paper('one', 'First Paper')]);
+    const getHealth = vi.spyOn(storageManager, 'getHealth').mockImplementation(() => {
+      throw new Error('Broken shell');
+    });
+    render(<App />, { onCaughtError: () => {} });
+    expect(screen.getByRole('alert').textContent).toContain('Could not render the app');
+    getHealth.mockRestore();
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    await screen.findByRole('button', { name: 'More Options' });
+    expect(editor().state.doc.toString()).toContain('First Paper');
+  });
+
+  it('bounds retries for failed saves and automatically saves after a transient error', async () => {
+    const doc = paper('one', 'First Paper');
+    mockBoot([doc]);
+    const save = vi.spyOn(storageManager, 'saveDocument').mockResolvedValue();
+    save.mockRejectedValueOnce(new Error('Temporary failure'));
+    render(<App />);
+    await screen.findByRole('button', { name: 'More Options' });
+    vi.useFakeTimers();
+    try {
+      act(() => editor().dispatch({ changes: { from: doc.body.length, insert: 'Retry this edit' } }));
+      await act(() => vi.advanceTimersByTimeAsync(420));
+      expect(save).toHaveBeenCalledTimes(1);
+      await act(() => vi.advanceTimersByTimeAsync(1000));
+      expect(save).toHaveBeenCalledTimes(2);
+      expect(save.mock.lastCall?.[0].body).toContain('Retry this edit');
+
+      save.mockRejectedValue(new Error('Persistent failure'));
+      act(() => editor().dispatch({ changes: { from: doc.body.length, insert: 'Another edit' } }));
+      await act(() => vi.advanceTimersByTimeAsync(3420));
+      expect(save).toHaveBeenCalledTimes(5);
+      expect(screen.getByRole('status').textContent).toContain('Could not save');
+      await act(() => vi.advanceTimersByTimeAsync(10000));
+      expect(save).toHaveBeenCalledTimes(5);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('switches from both document lists, flushes edits, and persists the active document', async () => {
@@ -278,7 +373,11 @@ describe('Revise App end-to-end UI integration', () => {
     render(<App />);
     const exportButton = await screen.findByRole('button', { name: 'Export' });
     fireEvent.click(exportButton);
-    act(() => menuAction('open-palette'));
+    act(() => {
+      for (const action of ['open-palette', 'open-details', 'open-storage', 'mode-preview']) {
+        menuAction(action);
+      }
+    });
     expect(screen.getAllByRole('dialog')).toEqual([screen.getByRole('dialog', { name: 'Export Document' })]);
     act(() => menuAction('new-document'));
     expect(screen.queryByRole('dialog')).toBeNull();
@@ -289,6 +388,67 @@ describe('Revise App end-to-end UI integration', () => {
     await act(async () => menuAction('import-markdown'));
     expect(openFileDialog).toHaveBeenCalledOnce();
     expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('leaves Escape to a native select and restores a mouse opener and More menu focus', async () => {
+    mockBoot([paper('one', 'First Paper')]);
+    render(<App />);
+    const exportButton = await screen.findByRole('button', { name: 'Export' });
+    expect(document.activeElement).toBe(document.body);
+    fireEvent.click(exportButton);
+    const format = screen.getByLabelText('Format');
+    expect(fireEvent.keyDown(format, { key: 'Escape' })).toBe(true);
+    expect(screen.getByRole('dialog', { name: 'Export Document' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    expect(document.activeElement).toBe(exportButton);
+
+    const item = openMore().getByRole('button', { name: /Document Details/ });
+    item.focus();
+    fireEvent.keyDown(item, { key: 'Escape' });
+    expect(screen.queryByRole('menu')).toBeNull();
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'More Options' }));
+  });
+
+  it('prints after frames and fonts, falls back when frames stall, and reports print failures', async () => {
+    mockBoot([paper('one', 'Math Paper', '$$\nx = y + z\n$$')]);
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Preview' }));
+    fireEvent.click(screen.getByRole('tab', { name: '2-Col' }));
+    const formula = document.querySelector<HTMLElement>('.pv-math-formula')!;
+    const math = formula.querySelector<HTMLElement>('.katex')!;
+    math.style.fontSize = '20px';
+    for (const base of formula.querySelectorAll('.katex-html > .base')) {
+      vi.spyOn(base, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 480, 20));
+    }
+    let finishFonts!: () => void;
+    const fonts = Object.getOwnPropertyDescriptor(document, 'fonts');
+    Object.defineProperty(document, 'fonts', {
+      configurable: true, value: { ready: new Promise<void>((resolve) => { finishFonts = resolve; }) },
+    });
+    const frame = vi.spyOn(window, 'requestAnimationFrame').mockReturnValue(123);
+    const cancel = vi.spyOn(window, 'cancelAnimationFrame');
+    const print = vi.spyOn(window, 'print').mockImplementation(() => { throw new Error('Print failed'); });
+    vi.useFakeTimers();
+    try {
+      fireEvent.click(screen.getByRole('button', { name: 'PDF' }));
+      expect(frame).toHaveBeenCalledTimes(1);
+      await act(() => vi.advanceTimersByTimeAsync(500));
+      expect(cancel).toHaveBeenCalledWith(123);
+      expect(print).not.toHaveBeenCalled();
+      await act(async () => finishFonts());
+      expect(print).toHaveBeenCalledOnce();
+      expect(formula.style.getPropertyValue('--math-print-width')).toBe('24.1');
+      expect(screen.getByRole('status').textContent).toContain('Could not print');
+
+      vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+      await act(async () => fireEvent.click(screen.getByRole('button', { name: 'PDF' })));
+      expect(frame).toHaveBeenCalledTimes(1);
+      expect(print).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+      if (fonts) Object.defineProperty(document, 'fonts', fonts);
+      else Reflect.deleteProperty(document, 'fonts');
+    }
   });
 
   it('inserts a theorem with the cursor on its blank body line at offset 33', async () => {
@@ -316,6 +476,11 @@ describe('Revise App end-to-end UI integration', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Preview' }));
     runCommand(command);
     expect(editor().state.doc.toString().slice((doc.body + '\n').length)).toContain(text);
+    if (command === 'Insert Theorem Block') {
+      const { doc: source, selection } = editor().state;
+      expect(selection.main.head).toBe(doc.body.length + 33);
+      expect(source.lineAt(selection.main.head).text).toBe('');
+    }
   });
 
   it.each([
@@ -346,7 +511,10 @@ describe('Revise App end-to-end UI integration', () => {
     const restored = paper('one', 'Restored Paper', 'Backup contents');
     const restoredSnapshot = snapshot(restored, 'From the backup');
     mockBoot([doc]);
-    const restore = vi.spyOn(storageManager, 'importFullVaultBackup').mockResolvedValue([restored]);
+    let completeRestore!: (documents: PaperDocument[]) => void;
+    const restore = vi.spyOn(storageManager, 'importFullVaultBackup').mockImplementation(() =>
+      new Promise((resolve) => { completeRestore = resolve; }),
+    );
     const listSnapshots = vi.spyOn(storageManager, 'listSnapshots').mockResolvedValueOnce([])
       .mockResolvedValue([restoredSnapshot]);
     const listAssets = vi.spyOn(idbStore, 'listAssets').mockResolvedValue([{
@@ -375,8 +543,10 @@ describe('Revise App end-to-end UI integration', () => {
 
     fireEvent.change(input, { target: { files: [file] } });
     fireEvent.click(storage.getByRole('button', { name: 'Confirm Restore' }));
+    await waitFor(() => expect(restore).toHaveBeenCalledWith(new Uint8Array([1, 2])));
+    expect((storage.getByRole('button', { name: /Export Vault/ }) as HTMLButtonElement).disabled).toBe(true);
+    await act(async () => completeRestore([restored]));
     await screen.findByText('Restored 1 document(s)');
-    expect(restore).toHaveBeenCalledWith(new Uint8Array([1, 2]));
     expect(listAssets).toHaveBeenCalledOnce();
     expect(listSnapshots.mock.calls).toEqual([[doc.id], [doc.id]]);
     expect(editor().state.doc.toString()).toBe(restored.body);
@@ -387,6 +557,36 @@ describe('Revise App end-to-end UI integration', () => {
     expect(screen.getByText('figures/restored.png')).toBeTruthy();
     fireEvent.click(screen.getByRole('tab', { name: 'Snapshots (1)' }));
     expect(screen.getByText(restoredSnapshot.label)).toBeTruthy();
+  });
+
+  it('drops stale assets for restored documents when IndexedDB is absent', async () => {
+    const first = paper('one', 'First Paper');
+    const second = paper('two', 'Second Paper');
+    const assets = [first, second].map((doc): LocalAsset => ({
+      id: `asset-${doc.id}`, documentId: doc.id, filename: `figures/${doc.id}.png`,
+      dataUrl: 'data:image/png;base64,AA==', mimeType: 'image/png', sizeBytes: 1, createdAt: 0,
+    }));
+    vi.stubGlobal('indexedDB', undefined);
+    mockBoot([first, second], assets);
+    vi.spyOn(storageManager, 'importFullVaultBackup').mockResolvedValue([first]);
+    const listAssets = vi.spyOn(idbStore, 'listAssets');
+    render(<App />);
+    await screen.findByRole('button', { name: 'More Options' });
+    const storage = openStorage();
+    const input = screen.getByRole('dialog').querySelector('input[type="file"]')!;
+    const file = new File(['backup'], 'backup.zip');
+    Object.defineProperty(file, 'arrayBuffer', { value: async () => new ArrayBuffer(0) });
+    fireEvent.change(input, { target: { files: [file] } });
+    fireEvent.click(storage.getByRole('button', { name: 'Confirm Restore' }));
+    await screen.findByText(/Figures require IndexedDB/);
+    expect(listAssets).not.toHaveBeenCalled();
+    fireEvent.click(storage.getByRole('button', { name: 'Done' }));
+    runCommand('Document Details');
+    expect(screen.getByRole('tab', { name: 'Figures (0)' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    runCommand('Switch to: Second Paper');
+    runCommand('Document Details');
+    expect(screen.getByRole('tab', { name: 'Figures (1)' })).toBeTruthy();
   });
 
   it('ignores a snapshot list that resolves after switching documents', async () => {
@@ -436,7 +636,29 @@ describe('Revise App end-to-end UI integration', () => {
     expect(editor().state.doc.toString()).toBe(first.body);
   });
 
-  it('deletes the old asset record when uploading a figure with the same name', async () => {
+  it('keeps an edit made while a checkpoint restore waits for its backup', async () => {
+    const doc = paper('one', 'First Paper');
+    const earlier = snapshot({ ...doc, body: '# Old draft' }, 'Old draft');
+    mockBoot([doc]);
+    vi.spyOn(storageManager, 'listSnapshots').mockResolvedValue([earlier]);
+    let finishBackup!: (snapshot: DocumentSnapshot) => void;
+    vi.spyOn(storageManager, 'createSnapshot').mockImplementation(() =>
+      new Promise((resolve) => { finishBackup = resolve; }),
+    );
+    render(<App />);
+    await screen.findByRole('button', { name: 'More Options' });
+    runCommand('Document Details');
+    fireEvent.click(await screen.findByRole('tab', { name: 'Snapshots (1)' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Restore' }));
+    await act(async () => {
+      editor().dispatch({ changes: { from: doc.body.length, insert: 'Concurrent editor change' } });
+      finishBackup(snapshot(doc, 'Pre-restore'));
+    });
+    expect(editor().state.doc.toString()).toContain('Concurrent editor change');
+    expect(screen.getByRole('status').textContent).toContain('Checkpoint restore canceled');
+  });
+
+  it('replaces a figure under its existing storage ID and removes older duplicates', async () => {
     const doc = paper('one', 'First Paper');
     const original: LocalAsset = {
       id: 'old-figure',
@@ -447,26 +669,77 @@ describe('Revise App end-to-end UI integration', () => {
       sizeBytes: 1,
       createdAt: 0,
     };
-    mockBoot([doc], [original]);
+    const duplicate = { ...original, id: 'legacy-duplicate' };
+    mockBoot([doc], [original, duplicate]);
     const remove = vi.spyOn(storageManager, 'deleteAsset').mockResolvedValue();
     const save = vi.spyOn(storageManager, 'saveAsset').mockResolvedValue();
     render(<App />);
     await screen.findByRole('button', { name: 'More Options' });
     runCommand('Document Details');
-    fireEvent.click(screen.getByRole('tab', { name: 'Figures (1)' }));
+    fireEvent.click(screen.getByRole('tab', { name: 'Figures (2)' }));
     const input = screen.getByRole('dialog').querySelector('input[type="file"]')!;
     const file = new File(['replacement'], 'result.png', { type: 'image/png' });
     fireEvent.change(input, { target: { files: [file] } });
     await screen.findByText('Saved figure figures/result.png');
     expect(save).toHaveBeenCalledWith(expect.objectContaining({
-      documentId: original.documentId, filename: original.filename, sizeBytes: file.size,
+      id: original.id, documentId: original.documentId, filename: original.filename, sizeBytes: file.size,
     }));
-    expect(remove).toHaveBeenCalledExactlyOnceWith(original.id);
+    expect(remove).toHaveBeenCalledExactlyOnceWith(duplicate.id);
     expect(screen.getByRole('tab', { name: 'Figures (1)' })).toBeTruthy();
   });
 });
 
 describe('Preview rendering and export controls', () => {
+  it('renders nested lists, parser extensions, and a labeled unnumbered equation reference', () => {
+    const parsed = parseAcademicMarkdown('');
+    const citation = { type: 'citation' as const, keys: ['study'], command: 'citep' as const, prenote: 'see' };
+    const image = (alt: string, src: string) => ({ type: 'image', alt, src }) as unknown as InlineNode;
+    const nested = {
+      type: 'list' as const, ordered: false, line: 2,
+      items: [{ children: [
+        image('Local result', 'figures/result.png'),
+        image('Remote result', 'https://example.com/result.png'),
+        citation,
+        { type: 'ref' as const, label: 'eq:unnumbered', isEqRef: true },
+      ] }],
+    };
+    const list = {
+      type: 'list' as const, ordered: true, start: 5, line: 1,
+      items: [{ children: [{ type: 'text' as const, value: 'Parent' }], subBlocks: [nested] }],
+    };
+    parsed.blocks = [list];
+    parsed.citationOrder.set('study', 1);
+    parsed.labels.set('eq:unnumbered', {
+      label: 'eq:unnumbered', kind: 'equation', prefix: 'Equation', number: '', line: 3,
+    });
+    const dataUrl = 'data:image/png;base64,AA==';
+    const asset: LocalAsset = {
+      id: 'figure', documentId: 'one', filename: 'figures/result.png',
+      dataUrl, mimeType: 'image/png', sizeBytes: 1, createdAt: 0,
+    };
+    const { container } = render(<PreviewRenderer
+      parsed={parsed} bibMap={new Map()} bibliographyStyle="numeric"
+      assets={new Map([[asset.filename, asset]])}
+    />);
+    const child = within(container.querySelector('ol[start="5"] > li > ul > li')!);
+    expect(child.getByRole('img', { name: 'Local result' }).getAttribute('src')).toBe(dataUrl);
+    expect(child.getByText('Remote result', { exact: false })).toBeTruthy();
+    expect(child.queryByRole('img', { name: 'Remote result' })).toBeNull();
+    expect(child.getByText('[see 1]')).toBeTruthy();
+    expect(child.getByRole('link', { name: 'Equation' }).getAttribute('href')).toBe('#preview-eq:unnumbered');
+  });
+
+  it('renders level-four headings and keeps print equations contained without clipping', () => {
+    const parsed = parseAcademicMarkdown('#### Fourth-level heading');
+    render(<PreviewRenderer parsed={parsed} bibMap={new Map()} bibliographyStyle="numeric" assets={new Map()} />);
+    expect(screen.getByRole('heading', { level: 5 }).classList.contains('pv-h4')).toBe(true);
+    const css = readFileSync(resolve(fileURLToPath(import.meta.url), '../../src/styles/preview.css'), 'utf8');
+    const print = css.slice(css.indexOf('@media print'));
+    expect(css).toMatch(/\.pv-h4\s*\{[^}]*font-size:\s*1em/);
+    expect(print).toMatch(/\.pv-math-formula\s*\{[^}]*container-type:\s*inline-size[^}]*overflow:\s*visible/);
+    expect(print).toMatch(/\.pv-math-formula \.katex\s*\{[^}]*100cqw[^}]*white-space:\s*nowrap/);
+  });
+
   it('renders allowed Markdown links and leaves other schemes inert', () => {
     const links = {
       HTTP: 'http://example.com',
