@@ -8,7 +8,9 @@ contextBridge.exposeInMainWorld('reviseDesktop', {
   disconnectFolder: () => ipcRenderer.invoke('revise:disconnect-folder'),
   writeFolderFile: (relativePath: string, content: string | Uint8Array) =>
     ipcRenderer.invoke('revise:write-folder-file', relativePath, content),
+  deleteFolderFile: (relativePath: string) => ipcRenderer.invoke('revise:delete-folder-file', relativePath),
   readFolderFiles: () => ipcRenderer.invoke('revise:read-folder-files'),
+  readFolderAssets: () => ipcRenderer.invoke('revise:read-folder-assets'),
   saveFileDialog: (options: {
     defaultName: string;
     filters?: Array<{ name: string; extensions: string[] }>;
