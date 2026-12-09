@@ -277,6 +277,20 @@ interface InlineListProps {
   bibliographyStyle: 'authoryear' | 'numeric';
 }
 
+const LINK_PROTOCOLS = new Set(['http:', 'https:', 'mailto:']);
+
+function safeLinkHref(url: string): string | undefined {
+  const href = url.trim();
+  if (!href || href.startsWith('//') || /[\\\x00-\x1f\x7f]/.test(href)) return;
+
+  const scheme = href.match(/^[a-z][a-z\d+.-]*:/i)?.[0];
+  if (scheme) return LINK_PROTOCOLS.has(scheme.toLowerCase()) ? href : undefined;
+
+  // Relative links can contain colons after a path separator, query, or fragment.
+  if (href.split(/[/?#]/, 1)[0].includes(':')) return;
+  return href;
+}
+
 export const InlineList: React.FC<InlineListProps> = ({
   nodes,
   parsed,
@@ -338,17 +352,29 @@ export const InlineList: React.FC<InlineListProps> = ({
               />
             );
           }
-          case 'link':
+          case 'link': {
+            const href = safeLinkHref(node.url);
+            const label = (
+              <InlineList
+                nodes={node.text}
+                parsed={parsed}
+                bibMap={bibMap}
+                bibliographyStyle={bibliographyStyle}
+              />
+            );
+            if (!href) return <span key={idx}>{label}</span>;
             return (
-              <a key={idx} href={node.url} className="pv-link" target="_blank" rel="noreferrer">
-                <InlineList
-                  nodes={node.text}
-                  parsed={parsed}
-                  bibMap={bibMap}
-                  bibliographyStyle={bibliographyStyle}
-                />
+              <a
+                key={idx}
+                href={href}
+                className="pv-link"
+                target={href.startsWith('#') ? undefined : '_blank'}
+                rel="noopener noreferrer"
+              >
+                {label}
               </a>
             );
+          }
           case 'citation': {
             const text = formatInlineCitation(
               node.keys,
@@ -499,7 +525,7 @@ const FootnoteInlineMarker: React.FC<{
       setOpen(false);
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && !(e.target instanceof Element && e.target.closest('[aria-modal="true"]'))) {
         e.stopPropagation();
         e.stopImmediatePropagation();
         const active = document.activeElement;

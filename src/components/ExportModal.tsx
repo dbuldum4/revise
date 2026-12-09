@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -9,6 +9,7 @@ import {
   Printer,
   X,
 } from 'lucide-react';
+import { useModalFocus } from './CommandPalette';
 import type { LocalAsset, PaperDocument } from '../types/document';
 import {
   buildLatexZipBundle,
@@ -34,6 +35,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   onPrintPdf,
   onNotify,
 }) => {
+  const modalFocus = useModalFocus(onClose);
   const [format, setFormat] = useState<'latex' | 'markdown'>('latex');
   const [columns, setColumns] = useState<1 | 2>(initialColumns);
   const [fontSizePt, setFontSizePt] = useState<10 | 11 | 12>(11);
@@ -41,6 +43,13 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     doc.metadata.bibliographyStyle || 'authoryear',
   );
   const [copied, setCopied] = useState(false);
+  const copyTimer = useRef<number | undefined>(undefined);
+  const copyRequest = useRef(0);
+
+  useEffect(() => () => {
+    copyRequest.current++;
+    window.clearTimeout(copyTimer.current);
+  }, []);
 
   const output = useMemo(() => {
     if (format === 'markdown') {
@@ -63,29 +72,50 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   }, [doc, format, columns, fontSizePt, bibStyle]);
 
   const handleCopy = async () => {
-    await navigator.clipboard.writeText(output.code);
-    setCopied(true);
-    onNotify('Copied to clipboard');
-    setTimeout(() => setCopied(false), 1800);
+    const request = ++copyRequest.current;
+    window.clearTimeout(copyTimer.current);
+    setCopied(false);
+    try {
+      if (!navigator.clipboard?.writeText) {
+        onNotify('Clipboard unavailable. Download the export or select and copy the text.');
+        return;
+      }
+      await navigator.clipboard.writeText(output.code);
+      if (request !== copyRequest.current) return;
+      setCopied(true);
+      onNotify('Copied to clipboard');
+      copyTimer.current = window.setTimeout(() => setCopied(false), 1800);
+    } catch {
+      if (request === copyRequest.current) onNotify('Could not copy the export to the clipboard.');
+    }
   };
 
   const handleDownloadSingle = async () => {
-    const saved = await saveTextLocally(output.filename, output.code);
-    if (saved) onNotify(`Exported ${output.filename}`);
+    try {
+      const saved = await saveTextLocally(output.filename, output.code);
+      if (saved) onNotify(`Exported ${output.filename}`);
+    } catch {
+      onNotify(`Could not download ${output.filename}.`);
+    }
   };
 
   const handleDownloadZip = async () => {
-    const bundle = await buildLatexZipBundle(
-      doc,
-      { columns, fontSizePt, bibliographyStyle: bibStyle },
-      assets,
-    );
-    const saved = await saveBytesLocally(bundle.filename, bundle.bytes);
-    if (saved) onNotify(`Exported ${bundle.filename}`);
+    try {
+      const bundle = await buildLatexZipBundle(
+        doc,
+        { columns, fontSizePt, bibliographyStyle: bibStyle },
+        assets,
+      );
+      const saved = await saveBytesLocally(bundle.filename, bundle.bytes);
+      if (saved) onNotify(`Exported ${bundle.filename}`);
+    } catch {
+      onNotify('Could not export the LaTeX ZIP bundle.');
+    }
   };
 
   return (
     <div
+      {...modalFocus}
       className="modal-backdrop no-print"
       role="dialog"
       aria-modal="true"
@@ -114,6 +144,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                 </label>
                 <select
                   id="exp-format"
+                  data-initial-focus
                   className="field-select"
                   value={format}
                   onChange={(e) => setFormat(e.target.value as 'latex' | 'markdown')}

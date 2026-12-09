@@ -35,7 +35,42 @@ export const PaperPreview: React.FC<PaperPreviewProps> = ({
   onOpenExport,
   onPrintPdf,
 }) => {
-  const parsed = useMemo(() => parseAcademicMarkdown(doc.body), [doc.body]);
+  const { parsed, abstractInlineNodes } = useMemo(() => {
+    const body = parseAcademicMarkdown(doc.body);
+    const abstract = {
+      titleModeH1: false,
+      secCounters: [0, 0, 0],
+      appendixMode: false,
+      appendixCounter: 0,
+      eqCounter: 0,
+      figCounter: 0,
+      tabCounter: 0,
+      directiveCounters: new Map(),
+      labels: body.labels,
+      footnotesRaw: new Map(),
+      footnotes: body.footnotes,
+      footnoteOrder: [...body.footnoteOrder],
+      citedKeys: [] as string[],
+      citationOrder: new Map<string, number>(),
+      outline: [],
+      usedDirectives: new Set(),
+      hasMath: false,
+      hasTables: false,
+      hasFigures: false,
+      hasCodeBlocks: false,
+      hasAppendix: false,
+    } satisfies Parameters<typeof parseInlines>[1];
+    const abstractInlineNodes = parseInlines(doc.metadata.abstract || '', abstract);
+    const citedKeys = [...new Set([...abstract.citedKeys, ...body.citedKeys])];
+    return {
+      abstractInlineNodes,
+      parsed: {
+        ...body,
+        citedKeys,
+        citationOrder: new Map(citedKeys.map((key, index) => [key, index + 1])),
+      },
+    };
+  }, [doc.body, doc.metadata.abstract]);
   const bibMap = useMemo(() => new Map(bibEntries.map((b) => [b.key, b])), [bibEntries]);
   const assetMap = useMemo(
     () => new Map(assets.filter((a) => a.documentId === doc.id).map((a) => [a.filename, a])),
@@ -53,33 +88,6 @@ export const PaperPreview: React.FC<PaperPreviewProps> = ({
     });
     return entries;
   }, [parsed.citedKeys, bibMap]);
-
-  const abstractInlineNodes = useMemo(() => {
-    if (!doc.metadata.abstract) return [];
-    return parseInlines(doc.metadata.abstract, {
-      titleModeH1: false,
-      secCounters: [0, 0, 0],
-      appendixMode: false,
-      appendixCounter: 0,
-      eqCounter: 0,
-      figCounter: 0,
-      tabCounter: 0,
-      directiveCounters: new Map(),
-      labels: parsed.labels,
-      footnotesRaw: new Map(),
-      footnotes: parsed.footnotes,
-      footnoteOrder: [],
-      citedKeys: [],
-      citationOrder: parsed.citationOrder,
-      outline: [],
-      usedDirectives: new Set(),
-      hasMath: false,
-      hasTables: false,
-      hasFigures: false,
-      hasCodeBlocks: false,
-      hasAppendix: false,
-    } as never);
-  }, [doc.metadata.abstract, parsed]);
 
   return (
     <div className="paper-preview-shell">
