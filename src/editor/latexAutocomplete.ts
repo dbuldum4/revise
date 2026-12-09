@@ -1,6 +1,5 @@
 import {
   autocompletion,
-  insertCompletionText,
   pickedCompletion,
   snippetCompletion,
   type Completion,
@@ -189,7 +188,7 @@ export function createAcademicAutocomplete(getBibEntries: () => BibEntry[]) {
     }
 
     const bracket = before.match(/(?<!\\)\[@(?:[a-zA-Z0-9./+:_-]+(?:,[^;[\]]*)?;\s*@)*([a-zA-Z0-9./+:_-]*)$/);
-    const latexCite = before.match(/(?<!\\)\\cite[pt]?(?:\[[^\]]*\])?\{(?:[a-zA-Z0-9./+:_-]+\s*,\s*)*([a-zA-Z0-9./+:_-]*)$/);
+    const latexCite = before.match(/(?<!\\)\\cite[pt]?(?:\[[^\]]*\]){0,2}\{(?:[a-zA-Z0-9./+:_-]+\s*,\s*)*([a-zA-Z0-9./+:_-]*)$/);
     const latexRef = before.match(/(?<!\\)\\(?:eq|auto)?ref\{([a-zA-Z0-9./+:_-]*)$/);
     const keyMatch = bracket ?? latexCite ?? latexRef;
     if (keyMatch) {
@@ -200,7 +199,10 @@ export function createAcademicAutocomplete(getBibEntries: () => BibEntry[]) {
         const alreadyClosed = /^(?:[,;][^[\]]*)?\]/.test(remainder.slice(suffix.length));
         const insert = completion.label + (bracket && !alreadyClosed ? ']' : '');
         view.dispatch({
-          ...insertCompletionText(view.state, insert, from, to + suffix.length),
+          changes: { from, to: to + suffix.length, insert },
+          selection: { anchor: from + completion.label.length },
+          scrollIntoView: true,
+          userEvent: 'input.complete',
           annotations: pickedCompletion.of(completion),
         });
       };
@@ -208,7 +210,7 @@ export function createAcademicAutocomplete(getBibEntries: () => BibEntry[]) {
       const refs: Completion[] = latexCite ? [] : Array.from(labels, (target) => ({
         label: target.label,
         apply,
-        detail: `${target.prefix} ${target.number}`,
+        detail: target.number ? `${target.prefix} ${target.number}` : target.prefix,
         info: target.title || `Line ${target.line}`,
         type: 'property',
       }));
@@ -223,7 +225,7 @@ export function createAcademicAutocomplete(getBibEntries: () => BibEntry[]) {
     }
 
     const macro = before.match(/(?<!\\)\\(?:begin\{[a-zA-Z]*|[a-zA-Z]+)$/);
-    const pathPrefix = /(?:^|\s)(?:[\w./~-]+|(?:[A-Za-z]:|\\\\)[\w. /\\-]*)$/;
+    const pathPrefix = /(?:^|\s)(?:[A-Za-z]:[\\/]|\\\\|\.{1,2}[\\/]|~[\\/]|\/)[^\s$]*$/;
     if (macro && !pathPrefix.test(before.slice(0, macro.index))) {
       return { from: pos - macro[0].length, options: LATEX_COMPLETIONS };
     }

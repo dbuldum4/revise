@@ -345,81 +345,26 @@ class DirectiveFooterWidget extends WidgetType {
 }
 
 class LiveTableWidget extends WidgetType {
-  constructor(
-    readonly headers: string[],
-    readonly alignments: Array<'left' | 'center' | 'right'>,
-    readonly rows: string[][],
-    readonly caption: string | undefined,
-    readonly tableNumber: number,
-    readonly from: number,
-    readonly inlineContext: InlineRenderContext,
-  ) {
+  constructor(readonly html: string) {
     super();
   }
 
   eq(other: LiveTableWidget): boolean {
-    return (
-      this.from === other.from &&
-      this.tableNumber === other.tableNumber &&
-      this.caption === other.caption &&
-      this.alignments.join(',') === other.alignments.join(',') &&
-      JSON.stringify(this.headers) === JSON.stringify(other.headers) &&
-      JSON.stringify(this.rows) === JSON.stringify(other.rows) &&
-      this.inlineContext.parsed === other.inlineContext.parsed &&
-      this.inlineContext.preview === other.inlineContext.preview
-    );
+    return this.html === other.html;
   }
 
   toDOM(view: EditorView): HTMLElement {
     const wrap = document.createElement('div');
     wrap.className = 'cm-live-table-wrap';
-
-    if (this.caption) {
-      const cap = document.createElement('div');
-      cap.className = 'cm-live-table-caption';
-      cap.innerHTML = `<strong>Table ${this.tableNumber}:</strong> ${renderInlineHtmlLite(this.caption, this.inlineContext)}`;
-      wrap.appendChild(cap);
-    }
-
-    const scrollWrap = document.createElement('div');
-    scrollWrap.className = 'cm-live-table-scroll';
-
-    const table = document.createElement('table');
-    table.className = 'cm-live-booktabs';
-
-    const thead = document.createElement('thead');
-    const trHead = document.createElement('tr');
-    this.headers.forEach((cell, idx) => {
-      const th = document.createElement('th');
-      th.style.textAlign = this.alignments[idx] || 'left';
-      th.innerHTML = renderInlineHtmlLite(cell, this.inlineContext);
-      trHead.appendChild(th);
-    });
-    thead.appendChild(trHead);
-    table.appendChild(thead);
-
-    const tbody = document.createElement('tbody');
-    for (const row of this.rows) {
-      const tr = document.createElement('tr');
-      this.headers.forEach((_, idx) => {
-        const td = document.createElement('td');
-        td.style.textAlign = this.alignments[idx] || 'left';
-        td.innerHTML = renderInlineHtmlLite(row[idx] || '', this.inlineContext);
-        tr.appendChild(td);
-      });
-      tbody.appendChild(tr);
-    }
-    table.appendChild(tbody);
-    scrollWrap.appendChild(table);
-    wrap.appendChild(scrollWrap);
+    wrap.innerHTML = this.html;
+    const scrollWrap = wrap.querySelector<HTMLElement>('.cm-live-table-scroll')!;
 
     wrap.addEventListener('mousedown', (e) => {
       if (isScrollbarClick(e, scrollWrap)) return;
       e.preventDefault();
-      view.dispatch({ selection: { anchor: this.from } });
+      view.dispatch({ selection: { anchor: view.posAtDOM(wrap) } });
       view.focus();
     });
-
     return wrap;
   }
 }
@@ -431,8 +376,7 @@ class LiveFigureWidget extends WidgetType {
     readonly caption: string,
     readonly figureNumber: number,
     readonly width: string | undefined,
-    readonly from: number,
-    readonly inlineContext: InlineRenderContext,
+    readonly captionHtml: string,
   ) {
     super();
   }
@@ -444,9 +388,7 @@ class LiveFigureWidget extends WidgetType {
       this.caption === other.caption &&
       this.figureNumber === other.figureNumber &&
       this.width === other.width &&
-      this.from === other.from &&
-      this.inlineContext.parsed === other.inlineContext.parsed &&
-      this.inlineContext.preview === other.inlineContext.preview
+      this.captionHtml === other.captionHtml
     );
   }
 
@@ -476,12 +418,12 @@ class LiveFigureWidget extends WidgetType {
     }
 
     const cap = document.createElement('figcaption');
-    cap.innerHTML = `<strong>Figure ${this.figureNumber}:</strong> ${renderInlineHtmlLite(this.caption, this.inlineContext)}`;
+    cap.innerHTML = `<strong>Figure ${this.figureNumber}:</strong> ${this.captionHtml}`;
     fig.appendChild(cap);
 
     fig.addEventListener('mousedown', (e) => {
       e.preventDefault();
-      view.dispatch({ selection: { anchor: this.from } });
+      view.dispatch({ selection: { anchor: view.posAtDOM(fig) } });
       view.focus();
     });
     return fig;
@@ -557,6 +499,54 @@ function parseAligns(cells: string[]): Array<'left' | 'center' | 'right'> {
   });
 }
 
+function renderTableHtml(
+  headers: string[],
+  rows: string[][],
+  alignments: ReturnType<typeof parseAligns>,
+  caption: string | undefined,
+  number: number | undefined,
+  context: InlineRenderContext,
+): string {
+  const cell = (tag: 'th' | 'td', text: string, column: number) =>
+    `<${tag} style="text-align:${alignments[column]}">${renderInlineHtmlLite(text, context)}</${tag}>`;
+  const head = headers.map((text, i) => cell('th', text, i)).join('');
+  const body = rows.map((row) =>
+    `<tr>${headers.map((_, i) => cell('td', row[i] ?? '', i)).join('')}</tr>`,
+  ).join('');
+  const title = number === undefined ? 'Table' : `Table ${number}`;
+  const captionHtml = caption
+    ? `<div class="cm-live-table-caption"><strong>${title}:</strong> ${renderInlineHtmlLite(caption, context)}</div>`
+    : '';
+  return `${captionHtml}<div class="cm-live-table-scroll"><table class="cm-live-booktabs">` +
+    `<thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`;
+}
+
+const renderedBlocks = new WeakMap<ParsedDocument, {
+  preview: LivePreviewContext;
+  htmlByLine: Map<number, string>;
+}>();
+
+function renderBlockOnce({ parsed, preview }: InlineRenderContext, line: number, render: () => string): string {
+  let cache = renderedBlocks.get(parsed);
+  if (!cache || cache.preview !== preview) {
+    cache = { preview, htmlByLine: new Map() };
+    renderedBlocks.set(parsed, cache);
+  }
+  const previous = cache.htmlByLine.get(line);
+  if (previous !== undefined) return previous;
+  const html = render();
+  cache.htmlByLine.set(line, html);
+  return html;
+}
+
+function closingMathDelimiter(text: string, from: number): number {
+  for (let i = from; i < text.length; i++) {
+    if (text[i] === '\\') i++;
+    else if (text.startsWith('$$', i)) return i;
+  }
+  return -1;
+}
+
 function buildDecorations(state: EditorState): DecorationSet {
   const ctx = state.field(livePreviewContextField);
   if (ctx.rawMode) {
@@ -606,11 +596,14 @@ function buildDecorations(state: EditorState): DecorationSet {
     const line = doc.line(lineNo);
     const trimmed = line.text.trim();
 
-    // 1. Fenced code block ```...```
-    if (trimmed.startsWith('```')) {
+    // 1. Fenced code blocks use backticks or tildes.
+    const fence = trimmed.match(/^(`{3,})[^`]*$|^(~{3,})/);
+    if (fence) {
+      const marker = fence[1] ?? fence[2];
+      const closingFence = new RegExp(`^${marker[0]}{${marker.length},}$`);
       decos.push(Decoration.line({ class: 'cm-live-code-fence' }).range(line.from));
       lineNo++;
-      while (lineNo <= doc.lines && !doc.line(lineNo).text.trim().startsWith('```')) {
+      while (lineNo <= doc.lines && !closingFence.test(doc.line(lineNo).text.trim())) {
         decos.push(Decoration.line({ class: 'cm-live-code-line' }).range(doc.line(lineNo).from));
         lineNo++;
       }
@@ -624,38 +617,29 @@ function buildDecorations(state: EditorState): DecorationSet {
     // 2. Display math block `$$...$$`
     if (trimmed.startsWith('$$')) {
       const startLine = line;
-      const starUnnumbered = trimmed.startsWith('$$*');
-      const openLen = starUnnumbered ? 3 : 2;
-      const afterOpen = trimmed.slice(openLen);
       let endLine = startLine;
-      let tex = '';
-
-      const sameLineClose = afterOpen.indexOf('$$');
-      if (sameLineClose !== -1) {
-        tex = afterOpen.slice(0, sameLineClose);
-      } else {
-        const buf: string[] = [];
-        if (afterOpen.trim()) buf.push(afterOpen);
-        let cur = lineNo + 1;
-        while (cur <= doc.lines) {
-          const l = doc.line(cur);
-          const idx = l.text.indexOf('$$');
-          if (idx !== -1) {
-            const before = l.text.slice(0, idx);
-            if (before.trim()) buf.push(before);
-            endLine = l;
-            break;
-          }
-          buf.push(l.text);
-          endLine = l;
-          cur++;
+      let from = line.text.indexOf('$$') + (trimmed.startsWith('$$*') ? 3 : 2);
+      const mathLines: string[] = [];
+      let end = line.text.length;
+      for (let number = lineNo; number <= doc.lines; number++) {
+        endLine = doc.line(number);
+        const close = closingMathDelimiter(endLine.text, from);
+        if (close !== -1) {
+          mathLines.push(endLine.text.slice(from, close));
+          const tail = endLine.text.slice(close + 2);
+          const attributes = tail.match(/^\s*(?:\{#[a-zA-Z0-9:_-]+\}\s*)?/);
+          end = close + 2 + (attributes?.[0].length ?? 0);
+          break;
         }
-        tex = buf.join('\n');
+        mathLines.push(endLine.text.slice(from));
+        end = endLine.text.length;
+        from = 0;
       }
 
-      tex = tex.replace(/\s*\{#[a-zA-Z0-9:_-]+\}\s*$/, '').trim();
+      const mathEnd = endLine.from + end;
+      const tex = mathLines.join('\n').replace(/\s*\{#[a-zA-Z0-9:_-]+\}\s*$/, '').trim();
       const mathMeta = mathByLine.get(lineNo);
-      const touching = selectionTouches(state, startLine.from, endLine.to);
+      const touching = selectionTouches(state, startLine.from, mathEnd);
 
       if (!touching) {
         decos.push(
@@ -668,7 +652,7 @@ function buildDecorations(state: EditorState): DecorationSet {
               false,
             ),
             block: true,
-          }).range(startLine.from, endLine.to),
+          }).range(startLine.from, mathEnd),
         );
       } else {
         for (let ln = startLine.number; ln <= endLine.number; ln++) {
@@ -691,6 +675,7 @@ function buildDecorations(state: EditorState): DecorationSet {
         );
       }
 
+      decorateInlineTokensOnLine(state, endLine, inlineContext, decos, false, end);
       lineNo = endLine.number + 1;
       continue;
     }
@@ -793,18 +778,14 @@ function buildDecorations(state: EditorState): DecorationSet {
 
       const touching = selectionTouches(state, startLine.from, endLine.to);
       if (!touching) {
-        const tableNum = tabByLine.get(lineNo)?.number ?? 1;
+        // Use the parser's numbering so live captions agree with preview and cross-references.
+        const tableNum = tabByLine.get(lineNo)?.number;
+        const html = renderBlockOnce(inlineContext, lineNo, () =>
+          renderTableHtml(headers, rows, alignments, caption, tableNum, inlineContext),
+        );
         decos.push(
           Decoration.replace({
-            widget: new LiveTableWidget(
-              headers,
-              alignments,
-              rows,
-              caption,
-              tableNum,
-              startLine.from,
-              inlineContext,
-            ),
+            widget: new LiveTableWidget(html),
             block: true,
           }).range(startLine.from, endLine.to),
         );
@@ -831,6 +812,7 @@ function buildDecorations(state: EditorState): DecorationSet {
         const resolvedUrl =
           asset?.dataUrl || (src.startsWith('data:') || src.startsWith('blob:') ? src : undefined);
         const figNum = figByLine.get(lineNo)?.number ?? 1;
+        const captionHtml = renderBlockOnce(inlineContext, lineNo, () => renderInlineHtmlLite(caption, inlineContext));
         decos.push(
           Decoration.replace({
             widget: new LiveFigureWidget(
@@ -839,8 +821,7 @@ function buildDecorations(state: EditorState): DecorationSet {
               caption,
               figNum,
               widthMatch?.[1],
-              line.from,
-              inlineContext,
+              captionHtml,
             ),
             block: true,
           }).range(line.from, line.to),
@@ -864,11 +845,16 @@ function buildDecorations(state: EditorState): DecorationSet {
     }
 
     // 7. Heading `# ...` (Document Title H1 with LaTeX bars, or numbered LaTeX sections)
-    const hMatch = line.text.match(/^(#{1,4})(\s+)(.+)$/);
+    const quote = line.text.match(/^(?:[ \t]*>[ \t]?)+/);
+    if (quote) {
+      decos.push(Decoration.line({ class: 'cm-live-blockquote' }).range(line.from));
+    }
+    const quoteLength = quote?.[0].length ?? 0;
+    const hMatch = line.text.slice(quoteLength).match(/^([ ]{0,3})(#{1,4})([ \t]+)(.+)$/);
     if (hMatch) {
       const meta = headingByLine.get(lineNo);
       const isTitle = Boolean(meta?.isTitle);
-      const effectiveLevel = meta?.level ?? hMatch[1].length;
+      const effectiveLevel = meta?.level ?? hMatch[2].length;
       const touchingLine = selectionOnLine(state, line.from, line.to);
 
       decos.push(
@@ -880,7 +866,7 @@ function buildDecorations(state: EditorState): DecorationSet {
       );
 
       if (!touchingLine) {
-        const hashEnd = line.from + hMatch[1].length + hMatch[2].length;
+        const hashEnd = line.from + quoteLength + hMatch[1].length + hMatch[2].length + hMatch[3].length;
         if (!isTitle && meta?.number) {
           decos.push(
             Decoration.replace({
@@ -905,14 +891,8 @@ function buildDecorations(state: EditorState): DecorationSet {
     }
 
     // 8. Blockquote
-    if (trimmed.startsWith('>')) {
-      decos.push(Decoration.line({ class: 'cm-live-blockquote' }).range(line.from));
-      const gtIdx = line.text.indexOf('>');
-      if (!selectionOnLine(state, line.from, line.to) && gtIdx !== -1) {
-        const hideEnd =
-          line.text[gtIdx + 1] === ' ' ? line.from + gtIdx + 2 : line.from + gtIdx + 1;
-        decos.push(Decoration.replace({}).range(line.from + gtIdx, hideEnd));
-      }
+    if (quote && !selectionOnLine(state, line.from, line.to)) {
+      decos.push(Decoration.replace({}).range(line.from, line.from + quoteLength));
     }
 
     // 9. Footnote definition line
@@ -943,7 +923,7 @@ interface InlineSpan {
 type InlineLiteral = InlineSpan & { kind: 'code' | 'math' };
 type InlineMarkup = InlineSpan & { kind: 'strong' | 'em' | 'strong-em' | 'strike' | 'link' };
 type InlineChip = { from: number; to: number } & (
-  | { kind: 'citation'; keys: string[]; command: 'cite' | 'citep' | 'citet'; locator?: string }
+  | { kind: 'citation'; keys: string[]; command: 'cite' | 'citep' | 'citet'; locator?: string; prenote?: string }
   | { kind: 'ref'; key: string; isEqRef: boolean }
   | { kind: 'footnote'; key: string }
 );
@@ -968,8 +948,9 @@ function readInlineLiteral(text: string, from: number, limit: number): InlineLit
         continue;
       }
       if (text[i] === '$' && text[i + 1] !== '$' && text[i - 1] !== '$') {
-        const currency = /\d/.test(text[from + 1]) && /\s/.test(text[i - 1]);
-        if (i === from + 1 || currency || /\d/.test(text[i + 1] ?? '')) return null;
+        const currency = /\d/.test(text[from + 1]) &&
+          (/\s/.test(text[i - 1]) || /\d/.test(text[i + 1] ?? ''));
+        if (i === from + 1 || currency) return null;
         return { kind: 'math', from, to: i + 1, innerFrom: from + 1, innerTo: i };
       }
     }
@@ -1013,7 +994,7 @@ function readLink(text: string, from: number, limit: number) {
   };
 }
 
-const citePattern = /^\\(cite[pt]?)(?:\[([^\]]*)\])?\{([^}]+)\}/;
+const citePattern = /^\\(cite[pt]?)(?:\[([^\]]*)\])?(?:\[([^\]]*)\])?\{([^}]+)\}/;
 const refPattern = /^\\(eqref|autoref|ref)\{([^}]+)\}/;
 const academicRefKey = /^(?:eq|sec|thm|lem|prop|cor|def|asm|rem|fig|tab|alg):[a-zA-Z0-9:_-]+$/;
 
@@ -1024,8 +1005,10 @@ function readInlineChip(text: string, from: number, limit: number): InlineChip |
     if (cite) {
       return {
         kind: 'citation', from, to: from + cite[0].length,
-        keys: cite[3].split(',').map((key) => key.trim()).filter(Boolean),
-        command: cite[1] as 'cite' | 'citep' | 'citet', locator: cite[2],
+        keys: cite[4].split(',').map((key) => key.trim()).filter(Boolean),
+        command: cite[1] as 'cite' | 'citep' | 'citet',
+        locator: (cite[3] ?? cite[2])?.trim(),
+        prenote: cite[3] === undefined ? undefined : cite[2]?.trim(),
       };
     }
     const ref = rest.match(refPattern);
@@ -1093,7 +1076,7 @@ function readMarkup(
       if (nested) i = nested.to - 1;
     } else if (skipNestedEmphasis && kind === 'em' && text.startsWith('**', i)) {
       const nested = readMarkup(text, i, limit, '**', 'strong', false);
-      if (nested) i = nested.to - 1;
+      i = nested ? nested.to - 1 : i + 1;
     }
   }
   return null;
@@ -1111,6 +1094,9 @@ function* inlineTokens(text: string, from: number, to: number, allowLinks = true
       if (text.startsWith('***', i)) token = readMarkup(text, i, to, '***', 'strong-em');
       else if (text.startsWith('**', i)) token = readMarkup(text, i, to, '**', 'strong');
       else token = readMarkup(text, i, to, '*', 'em');
+      if (!token) {
+        while (i + 1 < to && text[i + 1] === '*') i++;
+      }
     }
     if (!token && text.startsWith('~~', i)) token = readMarkup(text, i, to, '~~', 'strike');
     if (token) {
@@ -1122,7 +1108,7 @@ function* inlineTokens(text: string, from: number, to: number, allowLinks = true
 
 function resolveChip(token: InlineChip, { parsed, preview }: InlineRenderContext) {
   if (token.kind === 'citation') {
-    return formatCiteChip(token.keys, token.command, token.locator, preview, parsed);
+    return formatCiteChip(token, preview, parsed);
   }
   if (token.kind === 'ref') return formatRefChip(token.key, token.isEqRef, parsed.labels);
   const footnote = parsed.footnotes.get(token.key);
@@ -1194,6 +1180,7 @@ function decorateInlineTokensOnLine(
   context: InlineRenderContext,
   decos: Array<Range<Decoration>>,
   skipHeadingLabelEnd: boolean,
+  start = 0,
 ) {
   const text = line.text;
   const limit = skipHeadingLabelEnd
@@ -1247,18 +1234,16 @@ function decorateInlineTokensOnLine(
     }
   }
 
-  decorate(0, limit, true);
+  decorate(start, limit, true);
 }
 
 function formatCiteChip(
-  keys: string[],
-  command: 'cite' | 'citep' | 'citet',
-  locator: string | undefined,
+  { keys, command, locator, prenote }: Extract<InlineChip, { kind: 'citation' }>,
   ctx: LivePreviewContext,
   parsed: ParsedDocument,
 ): { label: string; tooltip: string; unresolved: boolean } {
   const unresolved = keys.some((k) => !ctx.bibMap.has(k));
-  const label = formatInlineCitation(
+  const formatted = formatInlineCitation(
     keys,
     ctx.bibMap,
     parsed.citationOrder,
@@ -1266,6 +1251,12 @@ function formatCiteChip(
     command,
     locator,
   );
+  let label = formatted;
+  if (prenote) {
+    label = formatted.startsWith('(') || formatted.startsWith('[')
+      ? formatted[0] + prenote + ' ' + formatted.slice(1)
+      : prenote + ' ' + formatted;
+  }
   const tooltip = keys
     .map((k) => {
       const entry = ctx.bibMap.get(k);
@@ -1288,8 +1279,9 @@ function formatRefChip(
       unresolved: true,
     };
   }
-  const text =
-    isEqRef || target.kind === 'equation'
+  const text = !target.number
+    ? target.prefix
+    : isEqRef || target.kind === 'equation'
       ? `Eq. (${target.number})`
       : `${target.prefix} ${target.number}`;
   const tooltip = target.title

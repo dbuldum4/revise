@@ -1,5 +1,5 @@
-import React, { useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef } from 'react';
-import { Compartment, EditorSelection, EditorState, Transaction } from '@codemirror/state';
+import React, { useImperativeHandle, useLayoutEffect, useMemo, useRef } from 'react';
+import { Compartment, EditorState, Transaction, type TransactionSpec } from '@codemirror/state';
 import {
   drawSelection,
   dropCursor,
@@ -14,7 +14,7 @@ import { searchKeymap, highlightSelectionMatches } from '@codemirror/search';
 import type { BibEntry, LocalAsset } from '../types/document';
 import { createAcademicAutocomplete } from './latexAutocomplete';
 import { reviseEditorTheme, reviseHighlightStyle } from './editorTheme';
-import { createLivePreviewExtension, setLivePreviewContext } from './livePreviewPlugin';
+import { createLivePreviewExtension, setLivePreviewContext, type LivePreviewContext } from './livePreviewPlugin';
 
 export interface ReviseEditorHandle {
   focus: () => void;
@@ -42,7 +42,7 @@ const editorCache = new Map<string, {
 }>();
 const MAX_CACHED_EDITORS = 12;
 
-function syncExternalBody(state: EditorState, body: string) {
+function syncExternalBody(state: EditorState, body: string): TransactionSpec | null {
   const current = state.doc.toString();
   if (current === body) return null;
   const nextDoc = state.toText(body);
@@ -58,15 +58,12 @@ function syncExternalBody(state: EditorState, body: string) {
     to--;
     end--;
   }
-  const clamp = (position: number) => Math.min(position, nextDoc.length);
-  return state.update({
-    changes: { from, to, insert: nextDoc.slice(from, end) },
-    selection: EditorSelection.create(
-      state.selection.ranges.map(({ anchor, head }) => EditorSelection.range(clamp(anchor), clamp(head))),
-      state.selection.mainIndex,
-    ),
+  const changes = state.changes({ from, to, insert: nextDoc.slice(from, end) });
+  return {
+    changes,
+    selection: state.selection.map(changes, 1),
     annotations: [Transaction.addToHistory.of(false), isolateHistory.of('full')],
-  });
+  };
 }
 
 export const ReviseEditor = React.forwardRef<ReviseEditorHandle, ReviseEditorProps>(
@@ -88,6 +85,7 @@ export const ReviseEditor = React.forwardRef<ReviseEditorHandle, ReviseEditorPro
     const mountRef = useRef<HTMLDivElement | null>(null);
     const viewRef = useRef<EditorView | null>(null);
     const mountedDocumentRef = useRef<string | null>(null);
+    const previewContextRef = useRef<LivePreviewContext | null>(null);
     const bibRef = useRef<BibEntry[]>(bibEntries);
     const onChangeBodyRef = useRef(onChangeBody);
     const onDropImageRef = useRef(onDropImageFile);
@@ -103,6 +101,10 @@ export const ReviseEditor = React.forwardRef<ReviseEditorHandle, ReviseEditorPro
     const assetMap = useMemo(
       () => new Map(assets.filter((a) => a.documentId === documentId).map((a) => [a.filename, a])),
       [assets, documentId],
+    );
+    const previewContext = useMemo(
+      () => ({ bibMap, bibliographyStyle, assets: assetMap, rawMode }),
+      [bibMap, bibliographyStyle, assetMap, rawMode],
     );
 
     const wrapSelectionCmd = (before: string, after: string, fallbackText = '') => {
@@ -146,23 +148,35 @@ export const ReviseEditor = React.forwardRef<ReviseEditorHandle, ReviseEditorPro
       if (!parent || !canvas) return;
       const pendingImages = new Set<{ from: number; to: number }>();
 
-      async function insertImage(
-        file: File, view: EditorView, source: 'paste' | 'drop', from: number, to = from,
+      async function insertImages(
+        files: File[], view: EditorView, source: 'paste' | 'drop', from: number, to = from,
       ) {
         const target = { from, to };
         const startedInDocument = mountedDocumentRef.current;
+        const upload = onDropImageRef.current;
+        const isCurrent = () => pendingImages.has(target) && viewRef.current === view &&
+          mountedDocumentRef.current === startedInDocument;
         pendingImages.add(target);
         try {
-          const filename = await onDropImageRef.current(file);
-          if (!filename || viewRef.current !== view || mountedDocumentRef.current !== startedInDocument) {
-            return;
+          const snippets: string[] = [];
+          for (const file of files) {
+            let filename: string | null = null;
+            try {
+              filename = await upload(file);
+            } catch {
+              // The other files in the batch can still be inserted.
+            }
+            if (!isCurrent()) return;
+            if (!filename) continue;
+            const slug = filename
+              .replace(/^figures\//, '')
+              .replace(/\.[^.]+$/, '')
+              .replace(/[^a-z0-9-]/gi, '-');
+            snippets.push(`![Figure caption](${filename}){#fig:${slug} width=85%}`);
           }
+          if (!snippets.length) return;
           pendingImages.delete(target);
-          const slug = filename
-            .replace(/^figures\//, '')
-            .replace(/\.[^.]+$/, '')
-            .replace(/[^a-z0-9-]/gi, '-');
-          const insert = `\n![Figure caption](${filename}){#fig:${slug} width=85%}\n`;
+          const insert = `\n${snippets.join('\n')}\n`;
           const selection = view.state.selection.main;
           const stillSelected = selection.from === target.from && selection.to === target.to;
           view.dispatch({
@@ -170,8 +184,6 @@ export const ReviseEditor = React.forwardRef<ReviseEditorHandle, ReviseEditorPro
             selection: stillSelected ? { anchor: target.from + insert.length } : undefined,
             userEvent: `input.${source}`,
           });
-        } catch {
-          // An attachment that failed to save has no filename to insert.
         } finally {
           pendingImages.delete(target);
         }
@@ -213,45 +225,48 @@ export const ReviseEditor = React.forwardRef<ReviseEditorHandle, ReviseEditorPro
         formatKeymap,
         EditorView.updateListener.of((update) => {
           if (!update.docChanged) return;
+          if (isExternalSyncRef.current) {
+            pendingImages.clear();
+            return;
+          }
           for (const target of pendingImages) {
             const from = update.changes.mapPos(target.from, 1);
             const to = update.changes.mapPos(target.to, -1);
             target.from = from;
             target.to = Math.max(from, to);
           }
-          if (!isExternalSyncRef.current) {
-            onChangeBodyRef.current(update.state.doc.toString());
-          }
+          onChangeBodyRef.current(update.state.doc.toString());
         }),
         EditorView.domEventHandlers({
           paste: (event, view) => {
+            const files: File[] = [];
             for (const item of Array.from(event.clipboardData?.items ?? [])) {
               if (!item.type.startsWith('image/')) continue;
               const file = item.getAsFile();
-              if (!file) continue;
-              const { from, to } = view.state.selection.main;
-              void insertImage(file, view, 'paste', from, to);
-              return true;
+              if (file) files.push(file);
             }
-            return false;
+            if (!files.length) return false;
+            const { from, to } = view.state.selection.main;
+            void insertImages(files, view, 'paste', from, to);
+            return true;
           },
           drop: (event, view) => {
-            const file = Array.from(event.dataTransfer?.files ?? []).find((f) => f.type.startsWith('image/'));
-            if (!file) return false;
+            const files = Array.from(event.dataTransfer?.files ?? []).filter((f) => f.type.startsWith('image/'));
+            if (!files.length) return false;
             const position = view.posAtCoords({ x: event.clientX, y: event.clientY });
-            void insertImage(file, view, 'drop', position ?? view.state.selection.main.head);
+            void insertImages(files, view, 'drop', position ?? view.state.selection.main.head);
             return true;
           },
         }),
       ];
 
-      const context = { bibMap, bibliographyStyle, assets: assetMap, rawMode };
       const cached = editorCache.get(documentId);
       editorCache.delete(documentId);
       let state: EditorState;
       if (cached) {
-        state = (syncExternalBody(cached.state, body)?.state ?? cached.state).update({
-          effects: [mountedExtensions.reconfigure(extensions), setLivePreviewContext.of(context)],
+        state = cached.state.update({
+          ...syncExternalBody(cached.state, body),
+          effects: [mountedExtensions.reconfigure(extensions), setLivePreviewContext.of(previewContext)],
         }).state;
       } else {
         state = EditorState.create({
@@ -266,7 +281,7 @@ export const ReviseEditor = React.forwardRef<ReviseEditorHandle, ReviseEditorPro
             markdown(),
             reviseEditorTheme,
             reviseHighlightStyle,
-            createLivePreviewExtension(context),
+            createLivePreviewExtension(previewContext),
             mountedExtensions.of(extensions),
             keymap.of([indentWithTab, ...defaultKeymap, ...historyKeymap, ...searchKeymap]),
             placeholder('# Title\n\nStart writing with $math$, $$equations$$, and [@citations]…'),
@@ -277,12 +292,15 @@ export const ReviseEditor = React.forwardRef<ReviseEditorHandle, ReviseEditorPro
       const view = new EditorView({ state, parent });
       viewRef.current = view;
       mountedDocumentRef.current = documentId;
+      previewContextRef.current = previewContext;
       canvas.scrollTop = cached?.scrollTop ?? 0;
       view.scrollDOM.scrollTop = cached?.editorScrollTop ?? 0;
 
       return () => {
         viewRef.current = null;
         mountedDocumentRef.current = null;
+        previewContextRef.current = null;
+        pendingImages.clear();
         editorCache.set(documentId, {
           state: view.state.update({ effects: mountedExtensions.reconfigure([]) }).state,
           scrollTop: canvas.scrollTop,
@@ -300,28 +318,20 @@ export const ReviseEditor = React.forwardRef<ReviseEditorHandle, ReviseEditorPro
     useLayoutEffect(() => {
       const view = viewRef.current;
       if (!view) return;
-      const transaction = syncExternalBody(view.state, body);
-      if (!transaction) return;
-      isExternalSyncRef.current = true;
+      const sync = syncExternalBody(view.state, body);
+      const contextChanged = previewContextRef.current !== previewContext;
+      if (!sync && !contextChanged) return;
+      isExternalSyncRef.current = sync !== null;
       try {
-        view.dispatch(transaction);
+        view.dispatch({
+          ...sync,
+          effects: contextChanged ? setLivePreviewContext.of(previewContext) : undefined,
+        });
+        previewContextRef.current = previewContext;
       } finally {
         isExternalSyncRef.current = false;
       }
-    }, [body, documentId]);
-
-    useEffect(() => {
-      const view = viewRef.current;
-      if (!view) return;
-      view.dispatch({
-        effects: setLivePreviewContext.of({
-          bibMap,
-          bibliographyStyle,
-          assets: assetMap,
-          rawMode,
-        }),
-      });
-    }, [bibMap, bibliographyStyle, assetMap, rawMode]);
+    }, [body, documentId, previewContext]);
 
     return (
       <div
