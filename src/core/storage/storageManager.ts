@@ -16,6 +16,7 @@ import { isLocalStorageAvailable, recoveryMirror } from './recoveryMirror';
 export const DEFAULT_PREFERENCES: AppPreferences = {
   colorScheme: 'system',
   previewAlwaysLightPaper: false,
+  previewColumns: 1,
   fontSizePx: 18,
   autoSnapshotMinutes: 5,
 };
@@ -168,7 +169,15 @@ class LocalStorageManager {
     if (isIndexedDbAvailable()) {
       try {
         const idbPrefs = await idbStore.getPreferences();
-        if (idbPrefs) preferences = { ...preferences, ...idbPrefs };
+        if (idbPrefs) {
+          const walTs = walPrefs?.updatedAt ?? 0;
+          const idbTs = idbPrefs.updatedAt ?? 0;
+          if (!walPrefs || idbTs >= walTs) {
+            preferences = { ...preferences, ...idbPrefs };
+          } else {
+            preferences = { ...DEFAULT_PREFERENCES, ...idbPrefs, ...walPrefs };
+          }
+        }
         assets = await idbStore.listAssets();
       } catch {
         // Non-fatal
@@ -351,10 +360,11 @@ class LocalStorageManager {
   }
 
   async savePreferences(prefs: AppPreferences): Promise<void> {
-    recoveryMirror.writePreferences(prefs);
+    const stamped: AppPreferences = { ...prefs, updatedAt: Date.now() };
+    recoveryMirror.writePreferences(stamped);
     if (isIndexedDbAvailable()) {
       try {
-        await idbStore.setPreferences(prefs);
+        await idbStore.setPreferences(stamped);
       } catch {
         // Non-fatal
       }

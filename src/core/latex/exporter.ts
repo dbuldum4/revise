@@ -13,6 +13,7 @@ import {
   type ParsedDocument,
 } from '../parser';
 import { ML_PREAMBLE_MACRO_DEFS } from '../utils/katex';
+import { resolveFigureWidthLatex } from '../utils/figureWidth';
 
 export interface LatexExportOptions {
   columns: 1 | 2;
@@ -156,20 +157,14 @@ function renderInlinesToLatex(nodes: InlineNode[], parsed: ParsedDocument): stri
     .replace(/ (\\cite[pt]?|\\ref|\\eqref)/g, '~$1');
 }
 
-function widthToLatex(width?: string): string {
-  if (!width) return '0.85\\linewidth';
-  const pct = width.match(/^([0-9.]+)%$/);
-  if (pct) {
-    const frac = Math.min(1, Math.max(0.1, Number(pct[1]) / 100));
-    return `${frac.toFixed(2)}\\linewidth`;
-  }
-  return width.startsWith('\\') || width.includes('\\') ? width : `${width}\\linewidth`;
+function widthToLatex(width: string | undefined, columns: 1 | 2): string {
+  return resolveFigureWidthLatex(width, columns);
 }
 
 function renderBlocksToLatex(
   blocks: BlockNode[],
   parsed: ParsedDocument,
-  state: { emittedAppendix: boolean },
+  state: { emittedAppendix: boolean; columns: 1 | 2 },
 ): string {
   const parts: string[] = [];
 
@@ -249,7 +244,7 @@ function renderBlocksToLatex(
       case 'figure': {
         const captionTex = renderInlinesToLatex(block.caption, parsed);
         const label = block.label ? `\n  \\label{${block.label}}` : '';
-        const width = widthToLatex(block.width);
+        const width = widthToLatex(block.width, state.columns);
         parts.push(
           `\\begin{figure}[t]
   \\centering
@@ -371,7 +366,7 @@ export function exportToLatex(
     : [];
   const abstractTex = abstractNodes.length > 0 ? renderInlinesToLatex(abstractNodes, parsed) : '';
 
-  const bodyState = { emittedAppendix: false };
+  const bodyState = { emittedAppendix: false, columns: options.columns };
   const bodyTex = renderBlocksToLatex(parsed.blocks, parsed, bodyState);
 
   const effectiveTitle = parsed.documentTitle || doc.metadata.title;

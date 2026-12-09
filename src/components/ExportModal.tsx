@@ -20,20 +20,22 @@ import { saveBytesLocally, saveTextLocally } from '../core/utils/download';
 interface ExportModalProps {
   document: PaperDocument;
   assets: LocalAsset[];
+  initialColumns?: 1 | 2;
   onClose: () => void;
-  onPrintPdf: () => void;
+  onPrintPdf: (columns?: 1 | 2) => void;
   onNotify: (message: string) => void;
 }
 
 export const ExportModal: React.FC<ExportModalProps> = ({
   document: doc,
   assets,
+  initialColumns = 1,
   onClose,
   onPrintPdf,
   onNotify,
 }) => {
   const [format, setFormat] = useState<'latex' | 'markdown'>('latex');
-  const [columns, setColumns] = useState<1 | 2>(1);
+  const [columns, setColumns] = useState<1 | 2>(initialColumns);
   const [fontSizePt, setFontSizePt] = useState<10 | 11 | 12>(11);
   const [bibStyle, setBibStyle] = useState<'authoryear' | 'numeric'>(
     doc.metadata.bibliographyStyle || 'authoryear',
@@ -84,7 +86,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
 
   return (
     <div
-      className="modal-backdrop"
+      className="modal-backdrop no-print"
       role="dialog"
       aria-modal="true"
       aria-label="Export Document"
@@ -215,14 +217,14 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             className="btn-subtle"
             onClick={() => {
               onClose();
-              onPrintPdf();
+              onPrintPdf(columns);
             }}
           >
             <Printer size={14} />
             <span>Print / Save PDF</span>
           </button>
 
-          <div style={{ display: 'flex', gap: 8 }}>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
             <button type="button" className="btn-subtle" onClick={handleDownloadSingle}>
               {format === 'latex' ? <FileText size={14} /> : <Download size={14} />}
               <span>Download {format === 'latex' ? '.tex' : '.md'}</span>

@@ -92,9 +92,11 @@ export interface StorageHealth {
 export interface AppPreferences {
   colorScheme: ColorScheme;
   previewAlwaysLightPaper: boolean;
+  previewColumns: 1 | 2;
   fontSizePx: number;
   autoSnapshotMinutes: number;
   lastOpenDocumentId?: string;
+  updatedAt?: number;
 }
 
 export interface ReviseDesktopAPI {

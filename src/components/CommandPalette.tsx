@@ -44,7 +44,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ commands, onClos
 
   return (
     <div
-      className="modal-backdrop"
+      className="modal-backdrop is-palette no-print"
       role="dialog"
       aria-modal="true"
       aria-label="Command Palette"

@@ -22,6 +22,10 @@ import {
   type ParsedDocument,
 } from '../core/parser';
 import { renderKatex } from '../core/utils/katex';
+import {
+  FIGURE_WIDTH_ATTR_REGEX,
+  resolveFigureWidthCss,
+} from '../core/utils/figureWidth';
 
 export interface LivePreviewContext {
   bibMap: Map<string, BibEntry>;
@@ -50,6 +54,18 @@ const livePreviewContextField = StateField.define<LivePreviewContext>({
     return value;
   },
 });
+
+function isScrollbarClick(e: MouseEvent, scrollEl: HTMLElement): boolean {
+  if (e.target !== scrollEl) return false;
+  const rect = scrollEl.getBoundingClientRect();
+  const onHorizontalBar =
+    scrollEl.scrollWidth > scrollEl.clientWidth &&
+    e.clientY - rect.top >= scrollEl.clientHeight;
+  const onVerticalBar =
+    scrollEl.scrollHeight > scrollEl.clientHeight &&
+    e.clientX - rect.left >= scrollEl.clientWidth;
+  return onHorizontalBar || onVerticalBar;
+}
 
 class InlineMathWidget extends WidgetType {
   constructor(
@@ -128,9 +144,13 @@ class DisplayMathWidget extends WidgetType {
 
   toDOM(view: EditorView): HTMLElement {
     const wrap = document.createElement('div');
-    wrap.className = this.isLivePreviewBelow
-      ? 'cm-live-math-block cm-live-math-block-editing-preview'
-      : 'cm-live-math-block';
+    wrap.className = [
+      'cm-live-math-block',
+      this.isLivePreviewBelow ? 'cm-live-math-block-editing-preview' : '',
+      this.eqNumber !== undefined ? 'has-eq-number' : '',
+    ]
+      .filter(Boolean)
+      .join(' ');
 
     const eqContent = document.createElement('div');
     eqContent.className = 'cm-live-math-block-formula';
@@ -152,6 +172,7 @@ class DisplayMathWidget extends WidgetType {
 
     if (!this.isLivePreviewBelow) {
       wrap.addEventListener('mousedown', (e) => {
+        if (isScrollbarClick(e, eqContent)) return;
         e.preventDefault();
         const targetPos = Math.min(this.from + 3, view.state.doc.length);
         view.dispatch({ selection: { anchor: targetPos } });
@@ -162,7 +183,15 @@ class DisplayMathWidget extends WidgetType {
     return wrap;
   }
 
-  ignoreEvent(): boolean {
+  ignoreEvent(event: Event): boolean {
+    if (
+      event instanceof MouseEvent &&
+      event.target instanceof HTMLElement &&
+      event.target.classList.contains('cm-live-math-block-formula') &&
+      isScrollbarClick(event, event.target)
+    ) {
+      return true;
+    }
     return false;
   }
 }
@@ -318,6 +347,7 @@ class LiveTableWidget extends WidgetType {
       this.from === other.from &&
       this.tableNumber === other.tableNumber &&
       this.caption === other.caption &&
+      this.alignments.join(',') === other.alignments.join(',') &&
       this.headers.join('|') === other.headers.join('|') &&
       this.rows.map((r) => r.join('|')).join('\n') ===
         other.rows.map((r) => r.join('|')).join('\n')
@@ -334,6 +364,9 @@ class LiveTableWidget extends WidgetType {
       cap.innerHTML = `<strong>Table ${this.tableNumber}:</strong> ${renderInlineHtmlLite(this.caption)}`;
       wrap.appendChild(cap);
     }
+
+    const scrollWrap = document.createElement('div');
+    scrollWrap.className = 'cm-live-table-scroll';
 
     const table = document.createElement('table');
     table.className = 'cm-live-booktabs';
@@ -361,9 +394,11 @@ class LiveTableWidget extends WidgetType {
       tbody.appendChild(tr);
     }
     table.appendChild(tbody);
-    wrap.appendChild(table);
+    scrollWrap.appendChild(table);
+    wrap.appendChild(scrollWrap);
 
     wrap.addEventListener('mousedown', (e) => {
+      if (isScrollbarClick(e, scrollWrap)) return;
       e.preventDefault();
       view.dispatch({ selection: { anchor: this.from } });
       view.focus();
@@ -391,6 +426,7 @@ class LiveFigureWidget extends WidgetType {
       this.resolvedUrl === other.resolvedUrl &&
       this.caption === other.caption &&
       this.figureNumber === other.figureNumber &&
+      this.width === other.width &&
       this.from === other.from
     );
   }
@@ -403,8 +439,9 @@ class LiveFigureWidget extends WidgetType {
       const img = document.createElement('img');
       img.src = this.resolvedUrl;
       img.alt = this.caption;
-      if (this.width && this.width.endsWith('%')) {
-        img.style.maxWidth = this.width;
+      const cssWidth = resolveFigureWidthCss(this.width);
+      if (cssWidth) {
+        img.style.width = cssWidth;
       }
       fig.appendChild(img);
     } else {
@@ -747,7 +784,7 @@ function buildDecorations(state: EditorState): DecorationSet {
         const caption = figMatch[1].trim();
         const src = figMatch[2].trim();
         const attrs = figMatch[3] || '';
-        const widthMatch = attrs.match(/width\s*=\s*([0-9.]+%)/);
+        const widthMatch = attrs.match(FIGURE_WIDTH_ATTR_REGEX);
         const asset = ctx.assets.get(src);
         const resolvedUrl =
           asset?.dataUrl || (src.startsWith('data:') || src.startsWith('blob:') ? src : undefined);

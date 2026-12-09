@@ -77,7 +77,7 @@ export const DocumentModal: React.FC<DocumentModalProps> = ({
 
   return (
     <div
-      className="modal-backdrop"
+      className="modal-backdrop no-print"
       role="dialog"
       aria-modal="true"
       aria-label="Document Details"
@@ -121,7 +121,7 @@ export const DocumentModal: React.FC<DocumentModalProps> = ({
         <div className="modal-content" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
           {tab === 'details' && (
             <>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+              <div className="form-grid-2">
                 <div className="field-group">
                   <label className="field-label" htmlFor="doc-date">
                     Date
@@ -194,7 +194,7 @@ export const DocumentModal: React.FC<DocumentModalProps> = ({
                         </button>
                       )}
                     </div>
-                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+                    <div className="form-grid-2 is-tight">
                       <input
                         className="field-input"
                         placeholder="Affiliation"
@@ -312,9 +312,10 @@ export const DocumentModal: React.FC<DocumentModalProps> = ({
 
           {tab === 'history' && (
             <>
-              <div style={{ display: 'flex', gap: 8 }}>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                 <input
                   className="field-input"
+                  style={{ flex: '1 1 180px', minWidth: 0 }}
                   placeholder="Checkpoint label…"
                   value={snapshotLabel}
                   onChange={(e) => setSnapshotLabel(e.target.value)}

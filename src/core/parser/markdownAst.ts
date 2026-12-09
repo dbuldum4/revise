@@ -1,4 +1,5 @@
 import { extractMathLabel, isUnnumberedMath } from '../utils/katex';
+import { FIGURE_WIDTH_ATTR_REGEX } from '../utils/figureWidth';
 
 export type DirectiveKind =
   | 'theorem'
@@ -858,7 +859,7 @@ function parseDirectiveHeader(rest: string): { label?: string; title?: string } 
 
 function parseAttrs(attrStr: string): { label?: string; width?: string } {
   const labelMatch = attrStr.match(/#([a-zA-Z0-9:_-]+)/);
-  const widthMatch = attrStr.match(/width\s*=\s*([0-9.]+%|[0-9.]+\\?(?:linewidth|textwidth))/);
+  const widthMatch = attrStr.match(FIGURE_WIDTH_ATTR_REGEX);
   return {
     label: labelMatch ? labelMatch[1] : undefined,
     width: widthMatch ? widthMatch[1] : undefined,
