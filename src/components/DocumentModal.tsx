@@ -77,7 +77,7 @@ export const DocumentModal: React.FC<DocumentModalProps> = ({
 
   return (
     <div
-      className="modal-backdrop"
+      className="modal-backdrop no-print"
       role="dialog"
       aria-modal="true"
       aria-label="Document Details"
@@ -312,9 +312,10 @@ export const DocumentModal: React.FC<DocumentModalProps> = ({
 
           {tab === 'history' && (
             <>
-              <div style={{ display: 'flex', gap: 8 }}>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                 <input
                   className="field-input"
+                  style={{ flex: '1 1 180px', minWidth: 0 }}
                   placeholder="Checkpoint label…"
                   value={snapshotLabel}
                   onChange={(e) => setSnapshotLabel(e.target.value)}

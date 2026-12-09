@@ -44,7 +44,7 @@ export const StorageModal: React.FC<StorageModalProps> = ({
 
   return (
     <div
-      className="modal-backdrop"
+      className="modal-backdrop no-print"
       role="dialog"
       aria-modal="true"
       aria-label="Local Storage & Privacy"
@@ -161,7 +161,7 @@ export const StorageModal: React.FC<StorageModalProps> = ({
             <div style={{ fontSize: 12, color: 'var(--ink-secondary)' }}>
               Export your documents (as plain .md + .bib), figures, and snapshots into one self-contained local archive.
             </div>
-            <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
+            <div style={{ display: 'flex', gap: 8, marginTop: 4, flexWrap: 'wrap' }}>
               <button type="button" className="btn-subtle btn-xs" onClick={onExportVault}>
                 <Archive size={12} /> Export Vault (.zip)
               </button>

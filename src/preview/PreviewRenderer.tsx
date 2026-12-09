@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { BibEntry, LocalAsset } from '../types/document';
 import {
@@ -25,7 +25,7 @@ export const PreviewRenderer: React.FC<PreviewRendererProps> = ({
   assets,
 }) => {
   return (
-    <div className="preview-blocks">
+    <>
       {parsed.blocks.map((block, idx) => {
         if (block.type === 'heading' && block.isTitle) return null;
         return (
@@ -39,7 +39,7 @@ export const PreviewRenderer: React.FC<PreviewRendererProps> = ({
           />
         );
       })}
-    </div>
+    </>
   );
 };
 
@@ -415,6 +415,7 @@ const FootnoteInlineMarker: React.FC<{
   const [popoverStyle, setPopoverStyle] = useState<React.CSSProperties | null>(null);
   const buttonRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLSpanElement | null>(null);
+  const popoverId = useId();
 
   useLayoutEffect(() => {
     if (!open || !buttonRef.current) {
@@ -423,30 +424,53 @@ const FootnoteInlineMarker: React.FC<{
     }
 
     const margin = 12;
+    const gap = 8;
     const viewportW = window.innerWidth || 800;
     const viewportH = window.innerHeight || 600;
     const maxW = Math.min(280, Math.max(160, viewportW - margin * 2));
     const rect = buttonRef.current.getBoundingClientRect();
     const measuredW = popoverRef.current?.offsetWidth || maxW;
+    const measuredH = popoverRef.current?.offsetHeight || 0;
     const width = Math.min(measuredW, maxW);
 
     const centeredLeft = rect.left + rect.width / 2 - width / 2;
-    const left = Math.min(Math.max(margin, centeredLeft), Math.max(margin, viewportW - width - margin));
+    const left = Math.min(
+      Math.max(margin, centeredLeft),
+      Math.max(margin, viewportW - width - margin),
+    );
 
-    const placeBelow = rect.top < 140 && viewportH - rect.bottom > rect.top;
-    if (placeBelow) {
+    const capMaxH = Math.max(80, Math.min(280, Math.floor(viewportH * 0.45)));
+    const spaceAbove = Math.max(0, rect.top - margin - gap);
+    const spaceBelow = Math.max(0, viewportH - rect.bottom - margin - gap);
+    const neededH = measuredH > 0 ? Math.min(measuredH, capMaxH) : capMaxH;
+
+    let placeAbove: boolean;
+    if (spaceAbove >= neededH) {
+      placeAbove = true;
+    } else if (spaceBelow >= neededH) {
+      placeAbove = false;
+    } else {
+      placeAbove = spaceAbove >= spaceBelow;
+    }
+
+    const availableSpace = placeAbove ? spaceAbove : spaceBelow;
+    const maxHeight = Math.max(64, Math.min(capMaxH, Math.floor(availableSpace)));
+
+    if (placeAbove) {
       setPopoverStyle({
         position: 'fixed',
         left: `${left}px`,
-        top: `${rect.bottom + 8}px`,
+        bottom: `${Math.max(margin, viewportH - rect.top + gap)}px`,
         width: `${maxW}px`,
+        maxHeight: `${maxHeight}px`,
       });
     } else {
       setPopoverStyle({
         position: 'fixed',
         left: `${left}px`,
-        bottom: `${Math.max(margin, viewportH - rect.top + 8)}px`,
+        top: `${Math.max(margin, rect.bottom + gap)}px`,
         width: `${maxW}px`,
+        maxHeight: `${maxHeight}px`,
       });
     }
   }, [open]);
@@ -455,38 +479,60 @@ const FootnoteInlineMarker: React.FC<{
     if (!open) return;
 
     const close = () => setOpen(false);
+    const onScroll = (e: Event) => {
+      const target = e.target;
+      if (target instanceof Node && popoverRef.current?.contains(target)) {
+        return;
+      }
+      setOpen(false);
+    };
     const onPointerDown = (e: MouseEvent) => {
       const target = e.target as Node | null;
       if (
         target &&
-        (buttonRef.current?.contains(target) || popoverRef.current?.contains(target))
+        (buttonRef.current?.contains(target) ||
+          popoverRef.current?.contains(target) ||
+          (target instanceof Element && target.closest('.pv-footnote-popover')))
       ) {
         return;
       }
       setOpen(false);
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false);
+      if (e.key === 'Escape') {
+        const active = document.activeElement;
+        const focusInside =
+          active instanceof Node &&
+          Boolean(popoverRef.current?.contains(active) || buttonRef.current?.contains(active));
+        setOpen(false);
+        if (focusInside) {
+          buttonRef.current?.focus();
+        }
+      }
     };
 
     window.addEventListener('mousedown', onPointerDown);
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('resize', close);
-    window.addEventListener('scroll', close, true);
+    window.addEventListener('scroll', onScroll, true);
     return () => {
       window.removeEventListener('mousedown', onPointerDown);
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('resize', close);
-      window.removeEventListener('scroll', close, true);
+      window.removeEventListener('scroll', onScroll, true);
     };
   }, [open]);
+
+  const labelText = `Footnote ${number ?? rawId}`;
 
   const popoverNode =
     open && childrenNodes ? (
       <span
+        id={popoverId}
         ref={popoverRef}
-        className="pv-footnote-popover"
-        role="tooltip"
+        className="pv-footnote-popover no-print"
+        role="dialog"
+        aria-label={labelText}
         style={popoverStyle ?? undefined}
       >
         <span className="pv-footnote-popover-num">{number}.</span>{' '}
@@ -506,8 +552,9 @@ const FootnoteInlineMarker: React.FC<{
         type="button"
         className="pv-footnote-sup"
         onClick={() => setOpen((v) => !v)}
-        aria-label={`Footnote ${number ?? rawId}`}
+        aria-label={labelText}
         aria-expanded={open}
+        aria-controls={open ? popoverId : undefined}
       >
         {number ?? '?'}
       </button>

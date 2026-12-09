@@ -96,6 +96,7 @@ export interface AppPreferences {
   fontSizePx: number;
   autoSnapshotMinutes: number;
   lastOpenDocumentId?: string;
+  updatedAt?: number;
 }
 
 export interface ReviseDesktopAPI {

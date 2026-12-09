@@ -74,6 +74,8 @@ export const reviseEditorTheme = EditorView.theme({
   '.cm-tooltip-autocomplete > ul': {
     fontFamily: 'var(--font-ui)',
     maxHeight: '240px',
+    minWidth: '0',
+    maxWidth: '100%',
   },
   '.cm-tooltip-autocomplete > ul > li': {
     padding: '5px 10px',
@@ -82,6 +84,9 @@ export const reviseEditorTheme = EditorView.theme({
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: '12px',
+    minWidth: '0',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
     color: 'var(--ink-primary)',
   },
   '.cm-tooltip-autocomplete > ul > li[aria-selected]': {

@@ -22,7 +22,7 @@ interface ExportModalProps {
   assets: LocalAsset[];
   initialColumns?: 1 | 2;
   onClose: () => void;
-  onPrintPdf: () => void;
+  onPrintPdf: (columns?: 1 | 2) => void;
   onNotify: (message: string) => void;
 }
 
@@ -86,7 +86,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
 
   return (
     <div
-      className="modal-backdrop"
+      className="modal-backdrop no-print"
       role="dialog"
       aria-modal="true"
       aria-label="Export Document"
@@ -217,7 +217,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             className="btn-subtle"
             onClick={() => {
               onClose();
-              onPrintPdf();
+              onPrintPdf(columns);
             }}
           >
             <Printer size={14} />

@@ -381,18 +381,29 @@ export const App: React.FC = () => {
     [notify],
   );
 
-  const handlePrintPdf = useCallback(async () => {
-    if (viewMode === 'write') {
-      setViewMode('preview');
-      await new Promise((r) => setTimeout(r, 120));
-    }
-    if (window.reviseDesktop?.isElectron && activeDoc) {
-      const res = await window.reviseDesktop.printToPdf(`${activeDoc.slug || 'document'}.pdf`);
-      if (res.saved) notify('Saved PDF');
-    } else {
-      window.print();
-    }
-  }, [viewMode, activeDoc, notify]);
+  const handlePrintPdf = useCallback(
+    async (overrideColumns?: 1 | 2) => {
+      let needsLayoutFlush = false;
+      if (overrideColumns !== undefined && overrideColumns !== prefs.previewColumns) {
+        updatePrefs({ previewColumns: overrideColumns });
+        needsLayoutFlush = true;
+      }
+      if (viewMode === 'write') {
+        setViewMode('preview');
+        needsLayoutFlush = true;
+      }
+      if (needsLayoutFlush) {
+        await new Promise((r) => setTimeout(r, 120));
+      }
+      if (window.reviseDesktop?.isElectron && activeDoc) {
+        const res = await window.reviseDesktop.printToPdf(`${activeDoc.slug || 'document'}.pdf`);
+        if (res.saved) notify('Saved PDF');
+      } else {
+        window.print();
+      }
+    },
+    [viewMode, activeDoc, notify, prefs.previewColumns, updatePrefs],
+  );
 
   const cycleColorScheme = useCallback(() => {
     const order: ColorScheme[] = ['dark', 'light', 'system'];
@@ -822,7 +833,7 @@ export const App: React.FC = () => {
           assets={assets}
           initialColumns={prefs.previewColumns}
           onClose={() => setExportOpen(false)}
-          onPrintPdf={() => void handlePrintPdf()}
+          onPrintPdf={(cols) => void handlePrintPdf(cols)}
           onNotify={notify}
         />
       )}

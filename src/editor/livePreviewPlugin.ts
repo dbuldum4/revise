@@ -55,6 +55,18 @@ const livePreviewContextField = StateField.define<LivePreviewContext>({
   },
 });
 
+function isScrollbarClick(e: MouseEvent, scrollEl: HTMLElement): boolean {
+  if (e.target !== scrollEl) return false;
+  const rect = scrollEl.getBoundingClientRect();
+  const onHorizontalBar =
+    scrollEl.scrollWidth > scrollEl.clientWidth &&
+    e.clientY - rect.top >= scrollEl.clientHeight;
+  const onVerticalBar =
+    scrollEl.scrollHeight > scrollEl.clientHeight &&
+    e.clientX - rect.left >= scrollEl.clientWidth;
+  return onHorizontalBar || onVerticalBar;
+}
+
 class InlineMathWidget extends WidgetType {
   constructor(
     readonly tex: string,
@@ -160,6 +172,7 @@ class DisplayMathWidget extends WidgetType {
 
     if (!this.isLivePreviewBelow) {
       wrap.addEventListener('mousedown', (e) => {
+        if (isScrollbarClick(e, eqContent)) return;
         e.preventDefault();
         const targetPos = Math.min(this.from + 3, view.state.doc.length);
         view.dispatch({ selection: { anchor: targetPos } });
@@ -377,6 +390,7 @@ class LiveTableWidget extends WidgetType {
     wrap.appendChild(scrollWrap);
 
     wrap.addEventListener('mousedown', (e) => {
+      if (isScrollbarClick(e, scrollWrap)) return;
       e.preventDefault();
       view.dispatch({ selection: { anchor: this.from } });
       view.focus();
