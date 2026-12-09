@@ -183,7 +183,15 @@ class DisplayMathWidget extends WidgetType {
     return wrap;
   }
 
-  ignoreEvent(): boolean {
+  ignoreEvent(event: Event): boolean {
+    if (
+      event instanceof MouseEvent &&
+      event.target instanceof HTMLElement &&
+      event.target.classList.contains('cm-live-math-block-formula') &&
+      isScrollbarClick(event, event.target)
+    ) {
+      return true;
+    }
     return false;
   }
 }

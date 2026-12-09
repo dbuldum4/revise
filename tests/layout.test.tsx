@@ -245,6 +245,10 @@ describe('CodeMirror live preview widgets', () => {
     const docText = [
       'Intro line',
       '',
+      '$$',
+      'x = a + b + c + d',
+      '$$',
+      '',
       '| A | B |',
       '| :--- | :--- |',
       '| 1 | 2 |',
@@ -297,6 +301,34 @@ describe('CodeMirror live preview widgets', () => {
     });
     scrollWrap!.dispatchEvent(barEvent);
     expect(barEvent.defaultPrevented).toBe(false);
+
+    // Simulate clicking on horizontal scrollbar track of DisplayMathWidget -> CM must ignoreEvent & not preventDefault
+    const mathFormula = parent.querySelector<HTMLElement>('.cm-live-math-block-formula');
+    expect(mathFormula).not.toBeNull();
+    Object.defineProperty(mathFormula!, 'scrollWidth', { value: 900, configurable: true });
+    Object.defineProperty(mathFormula!, 'clientWidth', { value: 400, configurable: true });
+    Object.defineProperty(mathFormula!, 'clientHeight', { value: 60, configurable: true });
+    vi.spyOn(mathFormula!, 'getBoundingClientRect').mockReturnValue({
+      top: 0,
+      left: 0,
+      right: 400,
+      bottom: 76,
+      width: 400,
+      height: 76,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    } as DOMRect);
+
+    const mathBarEvent = new MouseEvent('mousedown', {
+      bubbles: true,
+      cancelable: true,
+      clientX: 100,
+      clientY: 68,
+    });
+    mathFormula!.dispatchEvent(mathBarEvent);
+    expect(mathBarEvent.defaultPrevented).toBe(false);
+    expect(view.state.selection.main.anchor).toBe(0);
 
     // Edit alignment from :--- to ---: and verify widget updates
     const sepIdx = view.state.doc.toString().indexOf('| :--- | :--- |');
@@ -363,6 +395,15 @@ describe('Two-column persistence, reload recovery, Export PDF sync, and styleshe
     });
     const oneColTab = await screen.findByRole('tab', { name: '1-Col' });
     expect(oneColTab.getAttribute('aria-selected')).toBe('true');
+
+    // Open a footnote popover in Preview and press Escape: popover closes & stays in Preview (does not exit to Write)
+    const fnBtn = screen.getByRole('button', { name: 'Footnote 1' });
+    fireEvent.click(fnBtn);
+    expect(document.body.querySelector('.pv-footnote-popover')).not.toBeNull();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(document.body.querySelector('.pv-footnote-popover')).toBeNull();
+    // Still in Preview mode (Write button visible)
+    expect(screen.getByRole('button', { name: /Write/i })).toBeTruthy();
   });
 
   it('prefers newer WAL preferences over stale IndexedDB preferences on boot', async () => {
@@ -401,5 +442,6 @@ describe('Two-column persistence, reload recovery, Export PDF sync, and styleshe
       /\.sheet-two-columns\s+\.pv-table-wrap\.is-wide-table\s*\{[^}]*column-span:\s*all/,
     );
     expect(previewCss).toMatch(/@media print\s*\{[\s\S]*--paper-ink-strong:\s*#000000\s*!important/);
+    expect(previewCss).toMatch(/@media print\s*\{[\s\S]*--accent:\s*#0066cc\s*!important/);
   });
 });

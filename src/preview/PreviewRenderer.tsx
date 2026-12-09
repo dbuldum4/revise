@@ -500,6 +500,8 @@ const FootnoteInlineMarker: React.FC<{
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.stopPropagation();
+        e.stopImmediatePropagation();
         const active = document.activeElement;
         const focusInside =
           active instanceof Node &&
@@ -512,12 +514,12 @@ const FootnoteInlineMarker: React.FC<{
     };
 
     window.addEventListener('mousedown', onPointerDown);
-    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
     window.addEventListener('resize', close);
     window.addEventListener('scroll', onScroll, true);
     return () => {
       window.removeEventListener('mousedown', onPointerDown);
-      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keydown', onKeyDown, true);
       window.removeEventListener('resize', close);
       window.removeEventListener('scroll', onScroll, true);
     };
