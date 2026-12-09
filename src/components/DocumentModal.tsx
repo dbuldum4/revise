@@ -68,12 +68,11 @@ export const DocumentModal: React.FC<DocumentModalProps> = ({
 
   const addAuthor = () => {
     onChangeMetadata({
-      authors: [...doc.metadata.authors, { name: 'Co-Author', affiliation: '', email: '' }],
+      authors: [...doc.metadata.authors, { name: '', affiliation: '', email: '' }],
     });
   };
 
   const removeAuthor = (index: number) => {
-    if (doc.metadata.authors.length <= 1) return;
     onChangeMetadata({ authors: doc.metadata.authors.filter((_, i) => i !== index) });
   };
 
@@ -187,16 +186,15 @@ export const DocumentModal: React.FC<DocumentModalProps> = ({
                         value={author.name}
                         onChange={(e) => updateAuthor(idx, { name: e.target.value })}
                       />
-                      {doc.metadata.authors.length > 1 && (
-                        <button
-                          type="button"
-                          className="icon-btn"
-                          onClick={() => removeAuthor(idx)}
-                          title="Remove author"
-                        >
-                          <Trash2 size={13} />
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        onClick={() => removeAuthor(idx)}
+                        title="Remove author"
+                        aria-label="Remove author"
+                      >
+                        <Trash2 size={13} />
+                      </button>
                     </div>
                     <div className="form-grid-2 is-tight">
                       <input

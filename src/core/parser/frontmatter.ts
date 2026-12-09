@@ -5,13 +5,7 @@ import { stripFencedCode } from './markdownAst';
 export const DEFAULT_METADATA: PaperMetadata = {
   title: 'Untitled Document',
   shortTitle: '',
-  authors: [
-    {
-      name: 'First Author',
-      affiliation: 'Department of Computer Science',
-      email: 'author@university.edu',
-    },
-  ],
+  authors: [],
   date: new Date().toISOString().slice(0, 10),
   abstract: '',
   keywords: [],
@@ -32,6 +26,8 @@ export function parseFrontmatterDocument(rawMarkdown: string): {
     return {
       metadata: {
         ...DEFAULT_METADATA,
+        authors: [],
+        keywords: [],
         title: h1 ? h1[1].replace(/\s*\{#[^}]+\}\s*$/, '').trim() : DEFAULT_METADATA.title,
       },
       body: normalized,
@@ -97,7 +93,7 @@ function normalizeAuthors(input: unknown): Author[] {
     return [{ name: input.trim(), affiliation: '' }];
   }
   if (!Array.isArray(input)) {
-    return DEFAULT_METADATA.authors.map((a) => ({ ...a }));
+    return [];
   }
 
   return input

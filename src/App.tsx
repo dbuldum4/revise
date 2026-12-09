@@ -32,6 +32,7 @@ import {
   parseFrontmatterDocument,
 } from './core/parser';
 import {
+  createBlankDocument,
   DEFAULT_PREFERENCES,
   idbStore,
   isIndexedDbAvailable,
@@ -431,23 +432,7 @@ const AppShell: React.FC = () => {
   );
 
   const handleNewDocument = useCallback(() => {
-    const now = Date.now();
-    const fresh: PaperDocument = {
-      id: `doc-${now}-${Math.random().toString(36).slice(2, 6)}`,
-      slug: `untitled-${now % 10000}`,
-      metadata: {
-        title: 'Untitled',
-        authors: [{ name: 'Author Name', affiliation: '' }],
-        date: new Date().toISOString().slice(0, 10),
-        abstract: '',
-        keywords: [],
-        bibliographyStyle: 'authoryear',
-      },
-      body: `# Untitled\n\nStart writing here with inline math like $E = mc^2$, display equations, and sections.\n`,
-      bibtex: '',
-      createdAt: now,
-      updatedAt: now,
-    };
+    const fresh = createBlankDocument();
     setDocuments((prev) => [fresh, ...prev]);
     switchDocument(fresh.id);
     void queueDocumentSave(fresh, false);

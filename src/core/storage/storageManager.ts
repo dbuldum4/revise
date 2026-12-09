@@ -5,7 +5,7 @@ import type {
   PaperDocument,
   StorageHealth,
 } from '../../types/document';
-import { createStarterDocuments } from '../samples/starterPapers';
+import { createBlankDocument } from './blankDocument';
 import { computeDocumentStats } from '../utils/textStats';
 import { exportVaultZip, parseVaultBackup } from './backupVault';
 import { diskFolderSync } from './fileSystemSync';
@@ -137,17 +137,14 @@ class LocalStorageManager {
       }
 
       if (!documents.size) {
-        const starters = createStarterDocuments().filter((doc) =>
-          !layers.deleted.has(doc.id) && !recoveryMirror.isDeleted(doc.id));
-        for (const doc of starters) {
-          documents.set(doc.id, doc);
-          await this.healDocument(doc);
-          if (state.connected) await this.syncDocumentToDisk(doc, assets);
-        }
-        for (const doc of starters) {
-          // Snapshot failures degrade IndexedDB, while the starter remains usable.
+        const initial = createBlankDocument({ id: 'doc-revise-main', slug: 'untitled' });
+        if (!layers.deleted.has(initial.id) && !recoveryMirror.isDeleted(initial.id)) {
+          documents.set(initial.id, initial);
+          await this.healDocument(initial);
+          if (state.connected) await this.syncDocumentToDisk(initial, assets);
+          // Snapshot failures degrade IndexedDB, while the initial document remains usable.
           if (isIndexedDbAvailable()) {
-            await this.createSnapshotLocked(doc, 'Initial draft', 'manual').catch(() => {});
+            await this.createSnapshotLocked(initial, 'Initial draft', 'manual').catch(() => {});
           }
         }
       }

@@ -7,28 +7,95 @@ import {
   parseFrontmatterDocument,
   serializeFrontmatterDocument,
 } from '../src/core/parser';
-import { createStarterDocuments } from '../src/core/samples/starterPapers';
 import { renderKatex } from '../src/core/utils/katex';
 import { computeDocumentStats } from '../src/core/utils/textStats';
+import type { PaperMetadata } from '../src/types/document';
+
+const SAMPLE_METADATA: PaperMetadata = {
+  title: 'Adaptive Routing Notes',
+  shortTitle: 'Adaptive Routing',
+  authors: [
+    {
+      name: 'Author One',
+      affiliation: 'Department A',
+      email: 'one@example.test',
+      equalContribution: true,
+      corresponding: true,
+    },
+    {
+      name: 'Author Two',
+      affiliation: 'Department B',
+      equalContribution: true,
+    },
+  ],
+  date: '2025-05-15',
+  abstract: 'Sample abstract with $O(\\epsilon)$ bound.',
+  keywords: ['Attention', 'Long Context'],
+  bibliographyStyle: 'authoryear',
+};
+
+const SAMPLE_BIBTEX = `@article{vaswani2017attention,
+  title   = {Attention Is All You Need},
+  author  = {Vaswani, Ashish and Shazeer, Noam and Parmar, Niki and Uszkoreit, Jakob and Jones, Llion and Gomez, Aidan N. and Kaiser, Lukasz and Polosukhin, Illia},
+  journal = {CoRR},
+  year    = {2017}
+}
+
+@article{dao2022flashattention,
+  title   = {FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness},
+  author  = {Dao, Tri and Fu, Daniel Y. and Ermon, Stefano and Rudra, Atri and R\\'e, Christopher},
+  journal = {CoRR},
+  year    = {2022}
+}
+
+@article{hoffmann2022chinchilla,
+  title   = {Training Compute-Optimal Large Language Models},
+  author  = {Hoffmann, Jordan and Borgeaud, Sebastian and Mensch, Arthur and others},
+  journal = {CoRR},
+  year    = {2022}
+}
+
+@article{kaplan2020scaling,
+  title   = {Scaling Laws for Neural Language Models},
+  author  = {Kaplan, Jared and McCandlish, Sam and Henighan, Tom and others},
+  journal = {CoRR},
+  year    = {2020}
+}
+
+@article{beltagy2020longformer,
+  title   = {Longformer: The Long-Document Transformer},
+  author  = {Beltagy, Iz and Peters, Matthew E. and Cohan, Arman},
+  journal = {CoRR},
+  year    = {2020}
+}`;
 
 describe('Frontmatter parser & serializer', () => {
   it('round-trips metadata and markdown body cleanly', () => {
-    const [paper] = createStarterDocuments();
-    const serialized = serializeFrontmatterDocument(paper.metadata, paper.body);
+    const body = '# Adaptive Routing Notes\n\n## Routing Formulation {#sec:method}\n\nBody paragraph.\n';
+    const serialized = serializeFrontmatterDocument(SAMPLE_METADATA, body);
     expect(serialized.startsWith('---\n')).toBe(true);
 
     const reparsed = parseFrontmatterDocument(serialized);
-    expect(reparsed.metadata.title).toBe(paper.metadata.title);
+    expect(reparsed.metadata.title).toBe(SAMPLE_METADATA.title);
     expect(reparsed.metadata.authors).toHaveLength(2);
     expect(reparsed.metadata.authors[0].equalContribution).toBe(true);
     expect(reparsed.body).toContain('## Routing Formulation {#sec:method}');
+  });
+
+  it('defaults to no pre-filled authors when importing Markdown without frontmatter or authors', () => {
+    const plain = parseFrontmatterDocument('# Plain Notes\n\nHello.\n');
+    expect(plain.metadata.title).toBe('Plain Notes');
+    expect(plain.metadata.authors).toEqual([]);
+
+    const withoutAuthors = parseFrontmatterDocument('---\ntitle: Only Title\n---\n\nBody.\n');
+    expect(withoutAuthors.metadata.title).toBe('Only Title');
+    expect(withoutAuthors.metadata.authors).toEqual([]);
   });
 });
 
 describe('BibTeX parser & citation formatting', () => {
   it('parses BibTeX entries, nested braces, accents, and multiple authors', () => {
-    const [paper] = createStarterDocuments();
-    const entries = parseBibtex(paper.bibtex);
+    const entries = parseBibtex(SAMPLE_BIBTEX);
     expect(entries).toHaveLength(5);
 
     const dao = entries.find((e) => e.key === 'dao2022flashattention');
