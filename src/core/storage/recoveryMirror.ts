@@ -1,4 +1,5 @@
 import type { AppPreferences, PaperDocument } from '../../types/document';
+import { isPaperDocument } from './opfs';
 
 const WAL_PREFIX = 'revise:wal:doc:';
 const DOC_INDEX_KEY = 'revise:wal:index';
@@ -18,13 +19,24 @@ export function isLocalStorageAvailable(): boolean {
 
 export const recoveryMirror = {
   writeDocumentSync(doc: PaperDocument): boolean {
-    if (!isLocalStorageAvailable()) return false;
+    const key = `${WAL_PREFIX}${doc.id}`;
     try {
-      localStorage.setItem(`${WAL_PREFIX}${doc.id}`, JSON.stringify(doc));
-      const ids = this.listIds();
-      if (!ids.includes(doc.id)) {
-        ids.push(doc.id);
-        localStorage.setItem(DOC_INDEX_KEY, JSON.stringify(ids));
+      const previous = localStorage.getItem(key);
+      if ((this.readDocument(doc.id)?.updatedAt ?? -Infinity) > doc.updatedAt) return true;
+      const ids = readIndex();
+      const serialized = JSON.stringify(doc);
+      localStorage.setItem(key, serialized);
+      try {
+        if (!ids.includes(doc.id)) {
+          localStorage.setItem(DOC_INDEX_KEY, JSON.stringify([...ids, doc.id]));
+        }
+      } catch {
+        // Avoid consuming quota on an incomplete entry. Keep a concurrent tab's replacement.
+        if (localStorage.getItem(key) === serialized) {
+          if (previous === null) localStorage.removeItem(key);
+          else localStorage.setItem(key, previous);
+        }
+        return false;
       }
       return true;
     } catch {
@@ -33,10 +45,9 @@ export const recoveryMirror = {
   },
 
   deleteDocumentSync(docId: string): void {
-    if (!isLocalStorageAvailable()) return;
     try {
       localStorage.removeItem(`${WAL_PREFIX}${docId}`);
-      const ids = this.listIds().filter((id) => id !== docId);
+      const ids = readIndex().filter((id) => id !== docId);
       localStorage.setItem(DOC_INDEX_KEY, JSON.stringify(ids));
     } catch {
       // Ignore storage errors
@@ -44,37 +55,36 @@ export const recoveryMirror = {
   },
 
   listIds(): string[] {
-    if (!isLocalStorageAvailable()) return [];
     try {
-      const raw = localStorage.getItem(DOC_INDEX_KEY);
-      if (!raw) return [];
-      const parsed = JSON.parse(raw);
-      return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+      const ids = new Set(readIndex());
+      // Two tabs can update the index concurrently. The individual entries remain recoverable.
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (key?.startsWith(WAL_PREFIX)) ids.add(key.slice(WAL_PREFIX.length));
+      }
+      return [...ids].filter((id) => localStorage.getItem(`${WAL_PREFIX}${id}`) !== null);
     } catch {
       return [];
     }
   },
 
-  readAllDocuments(): PaperDocument[] {
-    if (!isLocalStorageAvailable()) return [];
-    const docs: PaperDocument[] = [];
-    for (const id of this.listIds()) {
-      try {
-        const raw = localStorage.getItem(`${WAL_PREFIX}${id}`);
-        if (!raw) continue;
-        const parsed = JSON.parse(raw) as PaperDocument;
-        if (parsed && parsed.id && parsed.metadata) {
-          docs.push(parsed);
-        }
-      } catch {
-        // Ignore corrupted entry
-      }
+  readDocument(id: string): PaperDocument | undefined {
+    try {
+      const raw = localStorage.getItem(`${WAL_PREFIX}${id}`);
+      const parsed: unknown = raw ? JSON.parse(raw) : undefined;
+      if (isPaperDocument(parsed) && parsed.id === id) return parsed;
+    } catch {
+      // A corrupt entry does not affect other papers.
     }
-    return docs.sort((a, b) => b.updatedAt - a.updatedAt);
+  },
+
+  readAllDocuments(): PaperDocument[] {
+    return this.listIds().map((id) => this.readDocument(id))
+      .filter((doc): doc is PaperDocument => doc !== undefined)
+      .sort((a, b) => b.updatedAt - a.updatedAt);
   },
 
   readPreferences(): AppPreferences | undefined {
-    if (!isLocalStorageAvailable()) return undefined;
     try {
       const raw = localStorage.getItem(PREFS_KEY);
       return raw ? (JSON.parse(raw) as AppPreferences) : undefined;
@@ -84,7 +94,6 @@ export const recoveryMirror = {
   },
 
   writePreferences(prefs: AppPreferences): void {
-    if (!isLocalStorageAvailable()) return;
     try {
       localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
     } catch {
@@ -92,3 +101,14 @@ export const recoveryMirror = {
     }
   },
 };
+
+function readIndex(): string[] {
+  const raw = localStorage.getItem(DOC_INDEX_KEY);
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}

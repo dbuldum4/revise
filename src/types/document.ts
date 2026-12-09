@@ -106,7 +106,11 @@ export interface ReviseDesktopAPI {
   getConnectedFolder: () => Promise<{ path: string; name: string } | null>;
   disconnectFolder: () => Promise<void>;
   writeFolderFile: (relativePath: string, content: string | Uint8Array) => Promise<void>;
-  readFolderFiles: () => Promise<Array<{ relativePath: string; content: string; updatedAt: number }>>;
+  deleteFolderFile?: (relativePath: string) => Promise<void>;
+  readFolderFiles: () => Promise<Array<{
+    relativePath: string; content: string; updatedAt: number; unreadable?: boolean;
+  }>>;
+  readFolderAssets?: ReviseDesktopAPI['readFolderFiles'];
   saveFileDialog: (options: {
     defaultName: string;
     filters?: Array<{ name: string; extensions: string[] }>;

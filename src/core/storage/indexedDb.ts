@@ -27,9 +27,14 @@ function openDb(): Promise<IDBDatabase> {
   }
   if (dbPromise) return dbPromise;
 
-  dbPromise = new Promise<IDBDatabase>((resolve, reject) => {
+  const opening = new Promise<IDBDatabase>((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
+    let blocked = false;
     req.onupgradeneeded = () => {
+      if (blocked) {
+        req.transaction?.abort();
+        return;
+      }
       const db = req.result;
       if (!db.objectStoreNames.contains(STORES.documents)) {
         db.createObjectStore(STORES.documents, { keyPath: 'id' });
@@ -46,14 +51,54 @@ function openDb(): Promise<IDBDatabase> {
         db.createObjectStore(STORES.meta, { keyPath: 'key' });
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => {
-      dbPromise = null;
-      reject(req.error || new Error('Failed to open IndexedDB'));
+    req.onsuccess = () => {
+      const db = req.result;
+      if (blocked) {
+        db.close();
+        return;
+      }
+      db.onversionchange = () => {
+        db.close();
+        if (dbPromise === opening) dbPromise = null;
+      };
+      db.onclose = () => {
+        if (dbPromise === opening) dbPromise = null;
+      };
+      resolve(db);
+    };
+    req.onerror = () => reject(req.error || new Error('Failed to open IndexedDB'));
+    req.onblocked = () => {
+      blocked = true;
+      reject(new Error('IndexedDB upgrade is blocked by another tab'));
     };
   });
+  dbPromise = opening;
+  void opening.catch(() => {
+    if (dbPromise === opening) dbPromise = null;
+  });
+  return opening;
+}
 
-  return dbPromise;
+async function transaction<T>(
+  stores: string | string[],
+  mode: IDBTransactionMode,
+  executor: (tx: IDBTransaction, capture: (value: T) => void) => void,
+): Promise<T> {
+  const db = await openDb();
+  return new Promise<T>((resolve, reject) => {
+    const tx = db.transaction(stores, mode);
+    let result: T;
+    const fail = () => reject(tx.error ?? new Error('IndexedDB transaction failed'));
+    tx.oncomplete = () => resolve(result);
+    tx.onabort = fail;
+    tx.onerror = fail;
+    try {
+      executor(tx, (value) => { result = value; });
+    } catch (error) {
+      tx.abort();
+      reject(error);
+    }
+  });
 }
 
 function txRequest<T>(
@@ -61,16 +106,10 @@ function txRequest<T>(
   mode: IDBTransactionMode,
   executor: (store: IDBObjectStore) => IDBRequest<T>,
 ): Promise<T> {
-  return openDb().then(
-    (db) =>
-      new Promise<T>((resolve, reject) => {
-        const tx = db.transaction(storeName, mode);
-        const store = tx.objectStore(storeName);
-        const req = executor(store);
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => reject(req.error);
-      }),
-  );
+  return transaction<T>(storeName, mode, (tx, capture) => {
+    const req = executor(tx.objectStore(storeName));
+    req.onsuccess = () => capture(req.result);
+  });
 }
 
 export const idbStore = {
@@ -83,24 +122,28 @@ export const idbStore = {
     await txRequest(STORES.documents, 'readwrite', (s) => s.put(doc));
   },
 
+  getDocument(id: string): Promise<PaperDocument | undefined> {
+    return txRequest(STORES.documents, 'readonly', (store) => store.get(id));
+  },
+
   async deleteDocument(id: string): Promise<void> {
-    await txRequest(STORES.documents, 'readwrite', (s) => s.delete(id));
+    await transaction([STORES.documents, STORES.snapshots, STORES.assets], 'readwrite', (tx) => {
+      tx.objectStore(STORES.documents).delete(id);
+      for (const name of [STORES.snapshots, STORES.assets]) {
+        const store = tx.objectStore(name);
+        const request = store.index('byDocument').getAllKeys(IDBKeyRange.only(id));
+        request.onsuccess = () => {
+          for (const key of request.result) store.delete(key);
+        };
+      }
+    });
   },
 
   async listSnapshots(documentId?: string): Promise<DocumentSnapshot[]> {
-    const db = await openDb();
-    return new Promise<DocumentSnapshot[]>((resolve, reject) => {
-      const tx = db.transaction(STORES.snapshots, 'readonly');
-      const store = tx.objectStore(STORES.snapshots);
-      const req = documentId
+    const items = await txRequest<DocumentSnapshot[]>(STORES.snapshots, 'readonly', (store) => documentId
         ? store.index('byDocument').getAll(IDBKeyRange.only(documentId))
-        : store.getAll();
-      req.onsuccess = () => {
-        const items = (req.result as DocumentSnapshot[]).sort((a, b) => b.timestamp - a.timestamp);
-        resolve(items);
-      };
-      req.onerror = () => reject(req.error);
-    });
+        : store.getAll());
+    return items.sort((a, b) => b.timestamp - a.timestamp);
   },
 
   async putSnapshot(snapshot: DocumentSnapshot): Promise<void> {
@@ -112,16 +155,9 @@ export const idbStore = {
   },
 
   async listAssets(documentId?: string): Promise<LocalAsset[]> {
-    const db = await openDb();
-    return new Promise<LocalAsset[]>((resolve, reject) => {
-      const tx = db.transaction(STORES.assets, 'readonly');
-      const store = tx.objectStore(STORES.assets);
-      const req = documentId
+    return txRequest<LocalAsset[]>(STORES.assets, 'readonly', (store) => documentId
         ? store.index('byDocument').getAll(IDBKeyRange.only(documentId))
-        : store.getAll();
-      req.onsuccess = () => resolve(req.result as LocalAsset[]);
-      req.onerror = () => reject(req.error);
-    });
+        : store.getAll());
   },
 
   async putAsset(asset: LocalAsset): Promise<void> {
