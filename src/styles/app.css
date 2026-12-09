@@ -10,6 +10,25 @@
   background: var(--surface-canvas);
 }
 
+.app-recovery {
+  margin: clamp(24px, 10vh, 96px) auto 0;
+  width: min(440px, calc(100% - 32px));
+  padding: 20px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 11px;
+  background: var(--surface-elevated);
+  color: var(--ink-primary);
+  font-family: var(--font-ui);
+}
+
+.app-recovery p {
+  margin: 0 0 12px;
+}
+
+.app-recovery button + button {
+  margin-left: 8px;
+}
+
 .mac-drag-strip {
   position: fixed;
   top: 0;
@@ -121,6 +140,13 @@
 
 .zen-menu-item:hover {
   background: var(--surface-hover);
+}
+
+.zen-menu-label {
+  padding: 5px 10px;
+  color: var(--ink-muted);
+  font-family: var(--font-ui);
+  font-size: 11px;
 }
 
 .zen-menu-kbd {
@@ -274,8 +300,7 @@
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 12px 10px;
-  margin: 12px 0;
+  padding: 24px 10px;
   max-width: 100%;
   min-width: 0;
   border-radius: 6px;
@@ -440,8 +465,7 @@
 
 /* Booktabs Academic Table in Editor */
 .cm-live-table-wrap {
-  margin: 18px 0;
-  padding: 6px 2px;
+  padding: 24px 2px;
   max-width: 100%;
   min-width: 0;
   border-radius: 6px;
@@ -494,7 +518,8 @@
 }
 
 .cm-live-figure {
-  margin: 18px 0;
+  margin: 0;
+  padding: 18px 0;
   max-width: 100%;
   text-align: center;
   cursor: pointer;

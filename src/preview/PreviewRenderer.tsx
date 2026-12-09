@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import React, { useContext, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { BibEntry, LocalAsset } from '../types/document';
 import {
@@ -18,6 +18,13 @@ interface PreviewRendererProps {
   assets: Map<string, LocalAsset>;
 }
 
+export const PreviewAssets = React.createContext<ReadonlyMap<string, LocalAsset> | undefined>(undefined);
+
+function resolvePreviewImage(src: string, assets?: ReadonlyMap<string, LocalAsset>) {
+  const url = assets?.get(src)?.dataUrl ?? src;
+  return /^data:image\/[a-z0-9.+-]+[;,]/i.test(url) || url.startsWith('blob:') ? url : undefined;
+}
+
 export const PreviewRenderer: React.FC<PreviewRendererProps> = ({
   parsed,
   bibMap,
@@ -25,7 +32,7 @@ export const PreviewRenderer: React.FC<PreviewRendererProps> = ({
   assets,
 }) => {
   return (
-    <>
+    <PreviewAssets.Provider value={assets}>
       {parsed.blocks.map((block, idx) => {
         if (block.type === 'heading' && block.isTitle) return null;
         return (
@@ -39,7 +46,7 @@ export const PreviewRenderer: React.FC<PreviewRendererProps> = ({
           />
         );
       })}
-    </>
+    </PreviewAssets.Provider>
   );
 };
 
@@ -137,10 +144,7 @@ const BlockView: React.FC<BlockViewProps> = ({
     }
 
     case 'figure': {
-      const asset = assets.get(block.src);
-      const url =
-        asset?.dataUrl ||
-        (block.src.startsWith('data:') || block.src.startsWith('blob:') ? block.src : undefined);
+      const url = resolvePreviewImage(block.src, assets);
       const cssWidth = resolveFigureWidthCss(block.width);
       return (
         <figure id={block.label ? `preview-${block.label}` : undefined} className="pv-figure">
@@ -249,8 +253,11 @@ const BlockView: React.FC<BlockViewProps> = ({
 
     case 'list': {
       const ListTag = block.ordered ? 'ol' : 'ul';
+      const start = block.ordered && 'start' in block && typeof block.start === 'number'
+        ? block.start
+        : undefined;
       return (
-        <ListTag className="pv-list">
+        <ListTag className="pv-list" start={start}>
           {block.items.map((item, idx) => (
             <li key={idx}>
               <InlineList
@@ -259,6 +266,16 @@ const BlockView: React.FC<BlockViewProps> = ({
                 bibMap={bibMap}
                 bibliographyStyle={bibliographyStyle}
               />
+              {item.subBlocks?.map((inner, index) => (
+                <BlockView
+                  key={`${inner.type}-${index}`}
+                  block={inner}
+                  parsed={parsed}
+                  bibMap={bibMap}
+                  bibliographyStyle={bibliographyStyle}
+                  assets={assets}
+                />
+              ))}
             </li>
           ))}
         </ListTag>
@@ -277,15 +294,33 @@ interface InlineListProps {
   bibliographyStyle: 'authoryear' | 'numeric';
 }
 
+// Accept the inline image shape emitted by newer parser versions as well.
+type PreviewInlineNode = InlineNode | { type: 'image'; alt: string; src: string };
+
+const LINK_PROTOCOLS = new Set(['http:', 'https:', 'mailto:']);
+
+function safeLinkHref(url: string): string | undefined {
+  const href = url.trim();
+  if (!href || href.startsWith('//') || /[\\\x00-\x1f\x7f]/.test(href)) return;
+
+  const scheme = href.match(/^[a-z][a-z\d+.-]*:/i)?.[0];
+  if (scheme) return LINK_PROTOCOLS.has(scheme.toLowerCase()) ? href : undefined;
+
+  // Relative links can contain colons after a path separator, query, or fragment.
+  if (href.split(/[/?#]/, 1)[0].includes(':')) return;
+  return href;
+}
+
 export const InlineList: React.FC<InlineListProps> = ({
   nodes,
   parsed,
   bibMap,
   bibliographyStyle,
 }) => {
+  const assets = useContext(PreviewAssets);
   return (
     <>
-      {nodes.map((node, idx) => {
+      {nodes.map((node: PreviewInlineNode, idx) => {
         switch (node.type) {
           case 'text':
             return <React.Fragment key={idx}>{node.value}</React.Fragment>;
@@ -338,17 +373,35 @@ export const InlineList: React.FC<InlineListProps> = ({
               />
             );
           }
-          case 'link':
+          case 'image': {
+            const src = resolvePreviewImage(node.src, assets);
+            return src
+              ? <img key={idx} className="pv-inline-image" src={src} alt={node.alt} />
+              : <React.Fragment key={idx}>{node.alt}</React.Fragment>;
+          }
+          case 'link': {
+            const href = safeLinkHref(node.url);
+            const label = (
+              <InlineList
+                nodes={node.text}
+                parsed={parsed}
+                bibMap={bibMap}
+                bibliographyStyle={bibliographyStyle}
+              />
+            );
+            if (!href) return <span key={idx}>{label}</span>;
             return (
-              <a key={idx} href={node.url} className="pv-link" target="_blank" rel="noreferrer">
-                <InlineList
-                  nodes={node.text}
-                  parsed={parsed}
-                  bibMap={bibMap}
-                  bibliographyStyle={bibliographyStyle}
-                />
+              <a
+                key={idx}
+                href={href}
+                className="pv-link"
+                target={href.startsWith('#') ? undefined : '_blank'}
+                rel="noopener noreferrer"
+              >
+                {label}
               </a>
             );
+          }
           case 'citation': {
             const text = formatInlineCitation(
               node.keys,
@@ -364,19 +417,28 @@ export const InlineList: React.FC<InlineListProps> = ({
                 return entry ? formatReferenceEntry(entry) : `Missing BibTeX: @${k}`;
               })
               .join('\n');
+            const prenote = 'prenote' in node && typeof node.prenote === 'string' ? node.prenote.trim() : '';
+            const textual = bibliographyStyle === 'authoryear' && node.command === 'citet';
+            const citation = !prenote ? text : textual
+              ? `${prenote} ${text}`
+              : `${text[0]}${prenote} ${text.slice(1)}`;
             return (
               <span key={idx} className="pv-citation" title={tooltip}>
-                {text}
+                {citation}
               </span>
             );
           }
           case 'ref': {
             const target = parsed.labels.get(node.label);
-            const label = target
-              ? node.isEqRef || target.kind === 'equation'
-                ? `Eq. (${target.number})`
-                : `${target.prefix} ${target.number}`
-              : `[?${node.label}]`;
+            let label = `[?${node.label}]`;
+            if (target) {
+              label = target.prefix;
+              if (target.number) {
+                label = node.isEqRef || target.kind === 'equation'
+                  ? `Eq. (${target.number})`
+                  : `${target.prefix} ${target.number}`;
+              }
+            }
             return (
               <a key={idx} href={`#preview-${node.label}`} className="pv-ref">
                 {label}
@@ -499,7 +561,7 @@ const FootnoteInlineMarker: React.FC<{
       setOpen(false);
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && !(e.target instanceof Element && e.target.closest('[aria-modal="true"]'))) {
         e.stopPropagation();
         e.stopImmediatePropagation();
         const active = document.activeElement;

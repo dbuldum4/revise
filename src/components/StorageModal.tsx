@@ -1,4 +1,4 @@
-import React, { useRef } from 'react';
+import React, { useLayoutEffect, useRef, useState } from 'react';
 import {
   Archive,
   CheckCircle2,
@@ -11,6 +11,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { useModalFocus } from './CommandPalette';
 import type { StorageHealth } from '../types/document';
 
 interface StorageModalProps {
@@ -19,7 +20,7 @@ interface StorageModalProps {
   onReconnectFolder: () => void;
   onDisconnectFolder: () => void;
   onExportVault: () => void;
-  onImportVault: (file: File) => void;
+  onImportVault: (file: File) => Promise<void>;
   onClose: () => void;
 }
 
@@ -33,6 +34,28 @@ export const StorageModal: React.FC<StorageModalProps> = ({
   onClose,
 }) => {
   const importRef = useRef<HTMLInputElement | null>(null);
+  const restoreButtonRef = useRef<HTMLButtonElement>(null);
+  const cancelRestoreRef = useRef<HTMLButtonElement>(null);
+  const [backup, setBackup] = useState<File | null>(null);
+  const [restoring, setRestoring] = useState(false);
+  const close = () => { if (!restoring) onClose(); };
+  const modalFocus = useModalFocus(close);
+
+  useLayoutEffect(() => {
+    if (backup) cancelRestoreRef.current?.focus();
+  }, [backup]);
+
+  const confirmRestore = async () => {
+    if (!backup || restoring) return;
+    setRestoring(true);
+    try {
+      await onImportVault(backup);
+    } finally {
+      setRestoring(false);
+      setBackup(null);
+      restoreButtonRef.current?.focus();
+    }
+  };
 
   const formatBytes = (b?: number) => {
     if (b === undefined) return '—';
@@ -44,11 +67,12 @@ export const StorageModal: React.FC<StorageModalProps> = ({
 
   return (
     <div
+      {...modalFocus}
       className="modal-backdrop no-print"
       role="dialog"
       aria-modal="true"
       aria-label="Local Storage & Privacy"
-      onClick={onClose}
+      onClick={close}
     >
       <div className="modal-panel is-medium" onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
@@ -58,7 +82,7 @@ export const StorageModal: React.FC<StorageModalProps> = ({
               Your work is persisted across multiple independent local storage layers — never sent to any server.
             </p>
           </div>
-          <button type="button" className="icon-btn" onClick={onClose} aria-label="Close">
+          <button type="button" className="icon-btn" onClick={close} aria-label="Close" aria-disabled={restoring}>
             <X size={16} />
           </button>
         </div>
@@ -128,18 +152,18 @@ export const StorageModal: React.FC<StorageModalProps> = ({
             <div style={{ display: 'flex', gap: 8, marginTop: 4, flexWrap: 'wrap' }}>
               {health.diskFolder.available && !health.diskFolder.connected && (
                 <>
-                  <button type="button" className="btn-accent btn-xs" onClick={onConnectFolder}>
+                  <button type="button" className="btn-accent btn-xs" onClick={onConnectFolder} disabled={restoring}>
                     <FolderOpen size={12} /> Connect Local Folder
                   </button>
                   {health.diskFolder.status === 'degraded' && (
-                    <button type="button" className="btn-subtle btn-xs" onClick={onReconnectFolder}>
+                    <button type="button" className="btn-subtle btn-xs" onClick={onReconnectFolder} disabled={restoring}>
                       <RefreshCw size={12} /> Reconnect &quot;{health.diskFolder.folderName}&quot;
                     </button>
                   )}
                 </>
               )}
               {health.diskFolder.connected && (
-                <button type="button" className="btn-subtle btn-xs" onClick={onDisconnectFolder}>
+                <button type="button" className="btn-subtle btn-xs" onClick={onDisconnectFolder} disabled={restoring}>
                   Disconnect Folder
                 </button>
               )}
@@ -162,13 +186,15 @@ export const StorageModal: React.FC<StorageModalProps> = ({
               Export your documents (as plain .md + .bib), figures, and snapshots into one self-contained local archive.
             </div>
             <div style={{ display: 'flex', gap: 8, marginTop: 4, flexWrap: 'wrap' }}>
-              <button type="button" className="btn-subtle btn-xs" onClick={onExportVault}>
+              <button type="button" className="btn-subtle btn-xs" onClick={onExportVault} disabled={restoring}>
                 <Archive size={12} /> Export Vault (.zip)
               </button>
               <button
+                ref={restoreButtonRef}
                 type="button"
                 className="btn-subtle btn-xs"
-                onClick={() => importRef.current?.click()}
+                aria-disabled={restoring}
+                onClick={() => { if (!restoring) importRef.current?.click(); }}
               >
                 <Upload size={12} /> Restore Backup
               </button>
@@ -179,11 +205,38 @@ export const StorageModal: React.FC<StorageModalProps> = ({
                 style={{ display: 'none' }}
                 onChange={(e) => {
                   const f = e.target.files?.[0];
-                  if (f) onImportVault(f);
+                  if (f && !restoring) setBackup(f);
                   e.target.value = '';
                 }}
               />
             </div>
+            {backup && (
+              <div className="notice-banner">
+                <p>Restoring {backup.name} replaces local documents that also exist in the backup.</p>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                  <button
+                    ref={cancelRestoreRef}
+                    type="button"
+                    className="btn-subtle btn-xs"
+                    disabled={restoring}
+                    onClick={() => {
+                      setBackup(null);
+                      restoreButtonRef.current?.focus();
+                    }}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-accent btn-xs"
+                    onClick={() => void confirmRestore()}
+                    aria-disabled={restoring}
+                  >
+                    {restoring ? 'Restoring…' : 'Confirm Restore'}
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
 
@@ -191,7 +244,7 @@ export const StorageModal: React.FC<StorageModalProps> = ({
           <span style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>
             Persistent storage requested automatically from the browser / OS.
           </span>
-          <button type="button" className="btn-accent" onClick={onClose}>
+          <button type="button" className="btn-accent" onClick={close} aria-disabled={restoring}>
             Done
           </button>
         </div>

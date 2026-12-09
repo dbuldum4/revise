@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { Clock, ImagePlus, Plus, RotateCcw, Trash2, X } from 'lucide-react';
+import { useModalFocus } from './CommandPalette';
 import type {
   Author,
   BibEntry,
@@ -46,6 +47,7 @@ export const DocumentModal: React.FC<DocumentModalProps> = ({
   onDeleteSnapshot,
   onClose,
 }) => {
+  const modalFocus = useModalFocus(onClose);
   const [tab, setTab] = useState<DocTab>(initialTab);
   const [bibFilter, setBibFilter] = useState('');
   const [snapshotLabel, setSnapshotLabel] = useState('');
@@ -77,6 +79,7 @@ export const DocumentModal: React.FC<DocumentModalProps> = ({
 
   return (
     <div
+      {...modalFocus}
       className="modal-backdrop no-print"
       role="dialog"
       aria-modal="true"
@@ -128,6 +131,7 @@ export const DocumentModal: React.FC<DocumentModalProps> = ({
                   </label>
                   <input
                     id="doc-date"
+                    data-initial-focus
                     className="field-input"
                     value={doc.metadata.date}
                     onChange={(e) => onChangeMetadata({ date: e.target.value })}

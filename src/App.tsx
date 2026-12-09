@@ -1,4 +1,6 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
+import { EditorView } from '@codemirror/view';
 import {
   Command,
   Download,
@@ -31,19 +33,112 @@ import {
 } from './core/parser';
 import {
   DEFAULT_PREFERENCES,
+  idbStore,
+  isIndexedDbAvailable,
   sanitizeFilename,
   storageManager,
 } from './core/storage';
 import { saveBytesLocally } from './core/utils/download';
 import { ReviseEditor, type ReviseEditorHandle } from './editor/ReviseEditor';
-import { PaperPreview } from './preview/PaperPreview';
+import { fitPrintEquations, PaperPreview } from './preview/PaperPreview';
 import { DocumentModal } from './components/DocumentModal';
 import { ExportModal } from './components/ExportModal';
 import { StorageModal } from './components/StorageModal';
-import { CommandPalette, type PaletteCommand } from './components/CommandPalette';
+import { CommandPalette, useModalFocus, type PaletteCommand } from './components/CommandPalette';
 
-export const App: React.FC = () => {
-  const [booted, setBooted] = useState(false);
+type Modal = 'document' | 'export' | 'storage' | 'palette';
+const MODAL_NAMES: Record<Modal, string> = {
+  document: 'Document Details',
+  export: 'Export Document',
+  storage: 'Local Storage',
+  palette: 'Command Palette',
+};
+
+interface PendingSave {
+  doc: PaperDocument;
+  timer?: number;
+  attempt?: number;
+  createAutoSnapshot?: boolean;
+}
+
+function normalizeMetadata(metadata: PaperMetadata): PaperMetadata {
+  return {
+    ...metadata,
+    title: typeof metadata?.title === 'string' ? metadata.title : 'Untitled',
+    date: typeof metadata?.date === 'string' ? metadata.date : '',
+    abstract: typeof metadata?.abstract === 'string' ? metadata.abstract : '',
+    authors: Array.isArray(metadata?.authors)
+      ? metadata.authors.filter((author) => typeof author?.name === 'string').map((author) => ({
+        ...author,
+        affiliation: typeof author.affiliation === 'string' ? author.affiliation : '',
+        email: typeof author.email === 'string' ? author.email : undefined,
+      }))
+      : [],
+    keywords: Array.isArray(metadata?.keywords)
+      ? metadata.keywords.filter((keyword) => typeof keyword === 'string')
+      : [],
+  };
+}
+
+function normalizeDocument(doc: PaperDocument): PaperDocument {
+  return { ...doc, metadata: normalizeMetadata(doc.metadata) };
+}
+
+type RecoveryAction = { label: string; run: () => void };
+
+function RecoveryDialog({ name, onClose }: { name: string; onClose: () => void }) {
+  const focus = useModalFocus(onClose);
+  return (
+    <div {...focus} className="modal-backdrop no-print" role="dialog" aria-modal="true" aria-label={name}>
+      <div className="modal-panel">
+        <div className="modal-content" role="alert">Could not open {name.toLowerCase()}.</div>
+        <div className="modal-footer">
+          <button className="btn-accent" onClick={onClose}>Close</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+class SurfaceBoundary extends React.Component<
+  { children: React.ReactNode; name: string; recovery?: RecoveryAction; onClose?: () => void },
+  { failed: boolean; retried: boolean }
+> {
+  state = { failed: false, retried: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  render() {
+    if (!this.state.failed) return this.props.children;
+    const { name, onClose, recovery } = this.props;
+    if (onClose) return <RecoveryDialog name={name} onClose={onClose} />;
+    return (
+      <div className="app-recovery no-print" role="alert">
+        <p>Could not render the {name}.</p>
+        {!this.state.retried && (
+          <button className="btn-accent" onClick={() => this.setState({ failed: false, retried: true })}>
+            Try again
+          </button>
+        )}
+        {recovery && (
+          <button className="btn-subtle" onClick={recovery.run}>{recovery.label}</button>
+        )}
+      </div>
+    );
+  }
+}
+
+export const App: React.FC = () => (
+  <SurfaceBoundary name="app" recovery={{ label: 'Reload Revise', run: () => window.location.reload() }}>
+    <AppShell />
+  </SurfaceBoundary>
+);
+
+const AppShell: React.FC = () => {
+  const [bootStatus, setBootStatus] = useState<'loading' | 'ready' | 'failed'>('loading');
+  const [bootAttempt, setBootAttempt] = useState(0);
   const [documents, setDocuments] = useState<PaperDocument[]>([]);
   const [activeDocId, setActiveDocId] = useState<string>('');
   const [assets, setAssets] = useState<LocalAsset[]>([]);
@@ -54,10 +149,7 @@ export const App: React.FC = () => {
   const [viewMode, setViewMode] = useState<ViewMode>('write');
   const [rawMode, setRawMode] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
-  const [docModalOpen, setDocModalOpen] = useState(false);
-  const [exportOpen, setExportOpen] = useState(false);
-  const [storageOpen, setStorageOpen] = useState(false);
-  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [modal, setModal] = useState<Modal | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [systemDark, setSystemDark] = useState<boolean>(() =>
     typeof window !== 'undefined' && typeof window.matchMedia === 'function'
@@ -66,9 +158,22 @@ export const App: React.FC = () => {
   );
 
   const editorRef = useRef<ReviseEditorHandle | null>(null);
-  const saveTimerRef = useRef<number | null>(null);
+  const shellRef = useRef<HTMLDivElement>(null);
+  const activeSelection = useRef({ id: '', revision: 0 });
+  const committedDocument = useRef<PaperDocument | undefined>(undefined);
+  const snapshotRequest = useRef(0);
+  const prefsRef = useRef(DEFAULT_PREFERENCES);
+  const pendingSaves = useRef(new Map<string, PendingSave>());
+  const savingDocuments = useRef(new Map<string, { doc: PaperDocument; promise: Promise<void> }>());
+  const saveTimersEnabled = useRef(false);
+  const assetsRef = useRef<LocalAsset[]>([]);
+  const assetWrites = useRef(Promise.resolve());
+  const restoringVault = useRef(false);
   const toastTimerRef = useRef<number | null>(null);
   const mdImportInputRef = useRef<HTMLInputElement | null>(null);
+  const moreButtonRef = useRef<HTMLButtonElement | null>(null);
+  const moreMenuRef = useRef<HTMLDivElement>(null);
+  const bootRequest = useRef<ReturnType<typeof storageManager.boot> | null>(null);
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
@@ -76,25 +181,46 @@ export const App: React.FC = () => {
     toastTimerRef.current = window.setTimeout(() => setToast(null), 2400);
   }, []);
 
+  useEffect(() => () => window.clearTimeout(toastTimerRef.current ?? undefined), []);
+
+  const activateDocument = useCallback((id: string) => {
+    if (activeSelection.current.id === id) return;
+    activeSelection.current = { id, revision: 0 };
+    setActiveDocId(id);
+    setSnapshots([]);
+  }, []);
+
+  const replaceAssets = useCallback((next: LocalAsset[]) => {
+    assetsRef.current = next;
+    setAssets(next);
+  }, []);
+
+  useEffect(() => storageManager.subscribeHealth(setHealth), []);
+
   useEffect(() => {
-    const unsub = storageManager.subscribeHealth(setHealth);
-    void storageManager.boot().then((res) => {
-      setDocuments(res.documents);
+    let current = true;
+    bootRequest.current ??= storageManager.boot();
+    void bootRequest.current.then((res) => {
+      if (!current) return;
+      setDocuments(res.documents.map(normalizeDocument));
+      prefsRef.current = res.preferences;
       setPrefs(res.preferences);
-      setAssets(res.assets);
+      replaceAssets(res.assets);
       const preferredId =
         res.preferences.lastOpenDocumentId &&
         res.documents.some((d) => d.id === res.preferences.lastOpenDocumentId)
           ? res.preferences.lastOpenDocumentId
           : res.documents[0]?.id || '';
-      setActiveDocId(preferredId);
-      setBooted(true);
+      activateDocument(preferredId);
+      setBootStatus('ready');
       if (res.recoveredFromWal) {
         notify('Recovered latest edits from local crash journal');
       }
+    }).catch(() => {
+      if (current) setBootStatus('failed');
     });
-    return unsub;
-  }, [notify]);
+    return () => { current = false; };
+  }, [activateDocument, bootAttempt, notify, replaceAssets]);
 
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
@@ -112,45 +238,155 @@ export const App: React.FC = () => {
   }, [resolvedDark]);
 
   const activeDoc = useMemo(
-    () => documents.find((d) => d.id === activeDocId) || documents[0],
+    () => documents.find((d) => d.id === activeDocId),
     [documents, activeDocId],
   );
+  useLayoutEffect(() => {
+    committedDocument.current = activeDoc;
+  }, [activeDoc]);
+
+  const refreshSnapshots = useCallback(async (id: string) => {
+    const selection = activeSelection.current;
+    if (!id || selection.id !== id) return;
+    const request = ++snapshotRequest.current;
+    const isCurrent = () =>
+      activeSelection.current === selection && snapshotRequest.current === request;
+    try {
+      const next = await storageManager.listSnapshots(id);
+      if (isCurrent()) setSnapshots(next);
+    } catch {
+      if (isCurrent()) notify('Could not load document snapshots.');
+    }
+  }, [notify]);
 
   useEffect(() => {
-    if (!activeDoc) return;
-    void storageManager.listSnapshots(activeDoc.id).then(setSnapshots);
-  }, [activeDoc?.id]);
+    void refreshSnapshots(activeDocId);
+  }, [activeDocId, refreshSnapshots]);
 
   const updatePrefs = useCallback((patch: Partial<AppPreferences>) => {
-    setPrefs((prev) => {
-      const next = { ...prev, ...patch };
-      void storageManager.savePreferences(next);
-      return next;
-    });
-  }, []);
+    const next = { ...prefsRef.current, ...patch };
+    prefsRef.current = next;
+    setPrefs(next);
+    void storageManager.savePreferences(next).catch(() => notify('Could not save preferences.'));
+  }, [notify]);
+
+  const queueDocumentSave = useCallback(function queueSave(
+    doc: PaperDocument,
+    createAutoSnapshot = true,
+    attempt = 0,
+  ) {
+    const previous = savingDocuments.current.get(doc.id)?.promise;
+    const save = () => {
+      const latest = pendingSaves.current.get(doc.id)?.doc ??
+        savingDocuments.current.get(doc.id)?.doc;
+      const result = storageManager.saveDocument(doc, {
+        createAutoSnapshot,
+        autoSnapshotMinutes: prefsRef.current.autoSnapshotMinutes,
+      });
+      // saveDocument mirrors synchronously. Preserve any newer edit in the crash journal.
+      if (latest && latest !== doc) storageManager.mirrorSync(latest);
+      return result;
+    };
+    const promise = previous ? previous.then(save, save) : save();
+    savingDocuments.current.set(doc.id, { doc, promise });
+    void promise.then(
+      () => {
+        if (savingDocuments.current.get(doc.id)?.promise === promise) {
+          savingDocuments.current.delete(doc.id);
+          void refreshSnapshots(doc.id);
+        }
+      },
+      () => {
+        if (savingDocuments.current.get(doc.id)?.promise === promise) {
+          savingDocuments.current.delete(doc.id);
+          if (pendingSaves.current.has(doc.id) || !saveTimersEnabled.current) return;
+          const pending: PendingSave = { doc, createAutoSnapshot, attempt };
+          if (attempt < 2) {
+            pending.timer = window.setTimeout(() => {
+              if (pendingSaves.current.get(doc.id) !== pending) return;
+              pendingSaves.current.delete(doc.id);
+              void queueSave(doc, createAutoSnapshot, attempt + 1);
+            }, 1000 * 2 ** attempt);
+          }
+          pendingSaves.current.set(doc.id, pending);
+          if (pending.timer === undefined) notify(`Could not save ${doc.metadata.title}.`);
+        }
+      },
+    );
+    return promise;
+  }, [notify, refreshSnapshots]);
+
+  const flushDocumentSave = useCallback((id: string) => {
+    const pending = pendingSaves.current.get(id);
+    if (!pending) return savingDocuments.current.get(id)?.promise;
+    window.clearTimeout(pending.timer);
+    pendingSaves.current.delete(id);
+    return queueDocumentSave(pending.doc, pending.createAutoSnapshot, pending.attempt);
+  }, [queueDocumentSave]);
+
+  const flushPendingSaves = useCallback(async () => {
+    const ids = new Set([...pendingSaves.current.keys(), ...savingDocuments.current.keys()]);
+    await Promise.all(Array.from(ids, flushDocumentSave));
+  }, [flushDocumentSave]);
+
+  useEffect(() => {
+    saveTimersEnabled.current = true;
+    const flush = () => { void flushPendingSaves().catch(() => {}); };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') flush();
+    };
+    window.addEventListener('beforeunload', flush);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      saveTimersEnabled.current = false;
+      window.removeEventListener('beforeunload', flush);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      flush();
+    };
+  }, [flushPendingSaves]);
 
   const persistDocument = useCallback(
     (nextDoc: PaperDocument, immediate = false) => {
+      if (activeSelection.current.id === nextDoc.id && committedDocument.current !== nextDoc) {
+        activeSelection.current.revision++;
+      }
       setDocuments((prev) => prev.map((d) => (d.id === nextDoc.id ? nextDoc : d)));
       storageManager.mirrorSync(nextDoc);
 
-      const flush = () => {
-        void storageManager
-          .saveDocument(nextDoc, { autoSnapshotMinutes: prefs.autoSnapshotMinutes })
-          .then(() => {
-            void storageManager.listSnapshots(nextDoc.id).then(setSnapshots);
-          });
-      };
-
-      if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+      window.clearTimeout(pendingSaves.current.get(nextDoc.id)?.timer);
       if (immediate) {
-        flush();
+        pendingSaves.current.delete(nextDoc.id);
+        return queueDocumentSave(nextDoc);
       } else {
-        saveTimerRef.current = window.setTimeout(flush, 420);
+        const timer = window.setTimeout(() => flushDocumentSave(nextDoc.id), 420);
+        pendingSaves.current.set(nextDoc.id, { doc: nextDoc, timer });
       }
     },
-    [prefs.autoSnapshotMinutes],
+    [flushDocumentSave, queueDocumentSave],
   );
+
+  const closeMenu = useCallback((restoreFocus = false) => {
+    if (restoreFocus || moreMenuRef.current?.contains(document.activeElement)) {
+      moreButtonRef.current?.focus();
+    }
+    setMenuOpen(false);
+  }, []);
+
+  const closeModal = useCallback(() => setModal(null), []);
+  const openModal = useCallback((next: Modal, trigger?: HTMLElement) => {
+    trigger?.focus();
+    closeMenu(menuOpen && !trigger);
+    setModal(next);
+  }, [closeMenu, menuOpen]);
+
+  const switchDocument = useCallback((id: string) => {
+    closeModal();
+    closeMenu();
+    if (activeSelection.current.id === id) return;
+    void flushPendingSaves().catch(() => {});
+    activateDocument(id);
+    updatePrefs({ lastOpenDocumentId: id });
+  }, [activateDocument, closeMenu, closeModal, flushPendingSaves, updatePrefs]);
 
   const handleChangeBody = useCallback(
     (nextBody: string) => {
@@ -213,13 +449,11 @@ export const App: React.FC = () => {
       updatedAt: now,
     };
     setDocuments((prev) => [fresh, ...prev]);
-    setActiveDocId(fresh.id);
-    updatePrefs({ lastOpenDocumentId: fresh.id });
-    void storageManager.saveDocument(fresh, { createAutoSnapshot: false });
+    switchDocument(fresh.id);
+    void queueDocumentSave(fresh, false);
     setViewMode('write');
-    setMenuOpen(false);
     notify('Created new document');
-  }, [notify, updatePrefs]);
+  }, [notify, queueDocumentSave, switchDocument]);
 
   const handleImportMarkdownText = useCallback(
     (filename: string, rawText: string) => {
@@ -236,104 +470,156 @@ export const App: React.FC = () => {
         updatedAt: now,
       };
       setDocuments((prev) => [imported, ...prev]);
-      setActiveDocId(imported.id);
-      updatePrefs({ lastOpenDocumentId: imported.id });
-      void storageManager.saveDocument(imported, { createAutoSnapshot: false });
+      switchDocument(imported.id);
+      void queueDocumentSave(imported, false);
       setViewMode('write');
       notify(`Opened ${filename}`);
     },
-    [notify, updatePrefs],
+    [notify, queueDocumentSave, switchDocument],
   );
 
   const handleOpenMarkdown = useCallback(async () => {
-    setMenuOpen(false);
-    if (window.reviseDesktop?.isElectron) {
-      const res = await window.reviseDesktop.openFileDialog({
-        filters: [{ name: 'Markdown Files', extensions: ['md', 'markdown', 'txt'] }],
-      });
-      if (res) handleImportMarkdownText(res.name, res.content);
-      return;
+    closeModal();
+    closeMenu();
+    try {
+      if (window.reviseDesktop?.isElectron) {
+        const res = await window.reviseDesktop.openFileDialog({
+          filters: [{ name: 'Markdown Files', extensions: ['md', 'markdown', 'txt'] }],
+        });
+        if (res) handleImportMarkdownText(res.name, res.content);
+      } else {
+        mdImportInputRef.current?.click();
+      }
+    } catch {
+      notify('Could not open the Markdown file.');
     }
-    mdImportInputRef.current?.click();
-  }, [handleImportMarkdownText]);
+  }, [closeMenu, closeModal, handleImportMarkdownText, notify]);
 
   const handleUploadAssetFile = useCallback(
     async (file: File): Promise<string | null> => {
-      if (!activeDoc) return null;
-      const dataUrl = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result));
-        reader.onerror = () => reject(reader.error);
-        reader.readAsDataURL(file);
-      });
+      const selection = activeSelection.current;
+      if (!selection.id || restoringVault.current) return null;
       const cleanName = sanitizeFilename(file.name.replace(/\.[^.]+$/, ''));
       const ext = file.name.split('.').pop()?.toLowerCase() || 'png';
       const filename = `figures/${cleanName}.${ext}`;
-      const asset: LocalAsset = {
-        id: `asset-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        documentId: activeDoc.id,
-        filename,
-        mimeType: file.type || 'image/png',
-        dataUrl,
-        sizeBytes: file.size,
-        createdAt: Date.now(),
-      };
-      await storageManager.saveAsset(asset);
-      setAssets((prev) => [
-        ...prev.filter((a) => !(a.documentId === activeDoc.id && a.filename === filename)),
-        asset,
-      ]);
-      notify(`Saved figure ${filename}`);
-      return filename;
+      const write = assetWrites.current.then(async () => {
+        const dataUrl = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result));
+          reader.onerror = () => reject(reader.error);
+          reader.readAsDataURL(file);
+        });
+        const matches = (existing: LocalAsset) =>
+          existing.documentId === selection.id && existing.filename === filename;
+        const existing = assetsRef.current.filter(matches);
+        const asset: LocalAsset = {
+          id: existing[0]?.id ?? `asset-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          documentId: selection.id,
+          filename,
+          mimeType: file.type || 'image/png',
+          dataUrl,
+          sizeBytes: file.size,
+          createdAt: Date.now(),
+        };
+        await storageManager.saveAsset(asset);
+        const removedIds = new Set([asset.id]);
+        let cleanupFailed = false;
+        for (const duplicate of existing.slice(1)) {
+          try {
+            await storageManager.deleteAsset(duplicate.id);
+            removedIds.add(duplicate.id);
+          } catch {
+            cleanupFailed = true;
+          }
+        }
+        replaceAssets([...assetsRef.current.filter((entry) => !removedIds.has(entry.id)), asset]);
+        return cleanupFailed;
+      });
+      assetWrites.current = write.then(() => {}, () => {});
+      try {
+        const cleanupFailed = await write;
+        notify(cleanupFailed
+          ? `Saved figure ${filename}, but could not remove an older duplicate.`
+          : `Saved figure ${filename}`);
+        return activeSelection.current === selection ? filename : null;
+      } catch {
+        notify(`Could not save figure ${filename}.`);
+        return null;
+      }
     },
-    [activeDoc, notify],
+    [notify, replaceAssets],
   );
 
   const handleDeleteAsset = useCallback(
     async (id: string) => {
-      await storageManager.deleteAsset(id);
-      setAssets((prev) => prev.filter((a) => a.id !== id));
-      notify('Removed figure');
+      const remove = assetWrites.current.then(async () => {
+        await storageManager.deleteAsset(id);
+        replaceAssets(assetsRef.current.filter((asset) => asset.id !== id));
+      });
+      assetWrites.current = remove.catch(() => {});
+      try {
+        await remove;
+        notify('Removed figure');
+      } catch {
+        notify('Could not remove the figure.');
+      }
     },
-    [notify],
+    [notify, replaceAssets],
   );
 
   const handleCreateSnapshot = useCallback(
     async (label: string) => {
       if (!activeDoc) return;
-      await storageManager.createSnapshot(activeDoc, label, 'manual');
-      setSnapshots(await storageManager.listSnapshots(activeDoc.id));
-      notify(`Saved checkpoint "${label}"`);
+      try {
+        await storageManager.createSnapshot(activeDoc, label, 'manual');
+        await refreshSnapshots(activeDoc.id);
+        notify(`Saved checkpoint "${label}"`);
+      } catch {
+        notify('Could not save the checkpoint.');
+      }
     },
-    [activeDoc, notify],
+    [activeDoc, notify, refreshSnapshots],
   );
 
   const handleRestoreSnapshot = useCallback(
     async (snap: DocumentSnapshot) => {
-      if (!activeDoc) return;
-      await storageManager.createSnapshot(activeDoc, 'Auto-backup before restore', 'pre-restore');
-      persistDocument(
-        {
+      const selection = activeSelection.current;
+      const revision = selection.revision;
+      if (selection.id !== activeDoc?.id || snap.documentId !== selection.id) return;
+      try {
+        await storageManager.createSnapshot(activeDoc, 'Auto-backup before restore', 'pre-restore');
+        if (activeSelection.current !== selection || restoringVault.current) return;
+        if (selection.revision !== revision || activeDoc !== committedDocument.current) {
+          notify('Checkpoint restore canceled because the document changed. Try restoring it again.');
+          void refreshSnapshots(activeDoc.id);
+          return;
+        }
+        await persistDocument({
           ...activeDoc,
-          metadata: structuredClone(snap.metadata),
+          metadata: normalizeMetadata(snap.metadata),
           body: snap.body,
           bibtex: snap.bibtex,
           updatedAt: Date.now(),
-        },
-        true,
-      );
-      notify(`Restored "${snap.label}"`);
+        }, true);
+        if (activeSelection.current === selection) notify(`Restored "${snap.label}"`);
+      } catch {
+        if (activeSelection.current === selection) notify('Could not restore the checkpoint.');
+      }
     },
-    [activeDoc, persistDocument, notify],
+    [activeDoc, persistDocument, notify, refreshSnapshots],
   );
 
   const handleDeleteSnapshot = useCallback(
     async (id: string) => {
       if (!activeDoc) return;
-      await storageManager.deleteSnapshot(id);
-      setSnapshots(await storageManager.listSnapshots(activeDoc.id));
+      try {
+        await storageManager.deleteSnapshot(id);
+        await refreshSnapshots(activeDoc.id);
+      } catch {
+        notify('Could not delete the checkpoint.');
+      }
     },
-    [activeDoc],
+    [activeDoc, notify, refreshSnapshots],
   );
 
   const handleConnectFolder = useCallback(async () => {
@@ -345,65 +631,147 @@ export const App: React.FC = () => {
             const byId = new Map(prev.map((d) => [d.id, d]));
             for (const imp of res.importedDocs) {
               const existing = byId.get(imp.id);
-              if (!existing || imp.updatedAt > existing.updatedAt) byId.set(imp.id, imp);
+              if (!existing || imp.updatedAt > existing.updatedAt) byId.set(imp.id, normalizeDocument(imp));
             }
             return Array.from(byId.values()).sort((a, b) => b.updatedAt - a.updatedAt);
           });
         }
         notify('Connected local folder');
       }
-    } catch {
-      notify('Folder selection cancelled');
+    } catch (error) {
+      if ((error instanceof Error || error instanceof DOMException) && error.name === 'AbortError') {
+        notify('Folder selection cancelled');
+      } else {
+        notify('Could not connect the local folder.');
+      }
     }
   }, [documents, notify]);
 
   const handleExportVault = useCallback(async () => {
-    const { bytes, filename } = await storageManager.exportFullVaultBackup();
-    const saved = await saveBytesLocally(filename, bytes);
-    if (saved) notify(`Exported ${filename}`);
-  }, [notify]);
+    try {
+      await Promise.all([flushPendingSaves(), assetWrites.current]);
+      const { bytes, filename } = await storageManager.exportFullVaultBackup();
+      const saved = await saveBytesLocally(filename, bytes);
+      if (saved) notify(`Exported ${filename}`);
+    } catch {
+      notify('Could not export the vault backup.');
+    }
+  }, [flushPendingSaves, notify]);
 
   const handleImportVault = useCallback(
     async (file: File) => {
+      if (restoringVault.current) return;
+      restoringVault.current = true;
       try {
         const bytes = new Uint8Array(await file.arrayBuffer());
+        await Promise.all([flushPendingSaves(), assetWrites.current]);
+        // Invalidate checkpoint reads or restores started before the vault changed.
+        activeSelection.current = { id: activeSelection.current.id, revision: 0 };
         const importedDocs = await storageManager.importFullVaultBackup(bytes);
+        const restoredIds = new Set(importedDocs.map((doc) => doc.id));
         setDocuments((prev) => {
           const map = new Map(prev.map((d) => [d.id, d]));
-          for (const d of importedDocs) map.set(d.id, d);
+          for (const d of importedDocs) map.set(d.id, normalizeDocument(d));
           return Array.from(map.values()).sort((a, b) => b.updatedAt - a.updatedAt);
         });
+        const discardReplacedAssets = () =>
+          replaceAssets(assetsRef.current.filter((asset) => !restoredIds.has(asset.documentId)));
+        if (!isIndexedDbAvailable()) {
+          discardReplacedAssets();
+          notify(`Restored ${importedDocs.length} document(s). Figures require IndexedDB.`);
+          return;
+        }
+        try {
+          replaceAssets(await idbStore.listAssets());
+        } catch {
+          discardReplacedAssets();
+          notify('Backup restored, but could not reload its figures.');
+          return;
+        }
         notify(`Restored ${importedDocs.length} document(s)`);
       } catch (err) {
         notify(err instanceof Error ? err.message : 'Failed to import backup');
+      } finally {
+        restoringVault.current = false;
+        await refreshSnapshots(activeSelection.current.id);
       }
     },
-    [notify],
+    [flushPendingSaves, notify, refreshSnapshots, replaceAssets],
   );
 
   const handlePrintPdf = useCallback(
     async (overrideColumns?: 1 | 2) => {
-      let needsLayoutFlush = false;
-      if (overrideColumns !== undefined && overrideColumns !== prefs.previewColumns) {
-        updatePrefs({ previewColumns: overrideColumns });
-        needsLayoutFlush = true;
-      }
-      if (viewMode === 'write') {
-        setViewMode('preview');
-        needsLayoutFlush = true;
-      }
-      if (needsLayoutFlush) {
-        await new Promise((r) => setTimeout(r, 120));
-      }
-      if (window.reviseDesktop?.isElectron && activeDoc) {
-        const res = await window.reviseDesktop.printToPdf(`${activeDoc.slug || 'document'}.pdf`);
-        if (res.saved) notify('Saved PDF');
-      } else {
-        window.print();
+      if (!activeDoc) return;
+      const selection = activeSelection.current;
+      try {
+        flushSync(() => {
+          closeModal();
+          setViewMode('preview');
+          if (overrideColumns !== undefined && overrideColumns !== prefsRef.current.previewColumns) {
+            updatePrefs({ previewColumns: overrideColumns });
+          }
+        });
+        if (document.visibilityState !== 'hidden') {
+          await new Promise<void>((resolve) => {
+            let frame: number;
+            const finish = () => {
+              window.clearTimeout(timeout);
+              window.cancelAnimationFrame(frame);
+              resolve();
+            };
+            const timeout = window.setTimeout(finish, 500);
+            frame = window.requestAnimationFrame(() => {
+              frame = window.requestAnimationFrame(finish);
+            });
+          });
+        }
+        await document.fonts?.ready;
+        const sheet = shellRef.current?.querySelector<HTMLElement>('.academic-paper-sheet');
+        if (activeSelection.current !== selection || !sheet) {
+          notify('Could not print because the preview is no longer available.');
+          return;
+        }
+        fitPrintEquations(sheet);
+        if (window.reviseDesktop?.isElectron) {
+          const res = await window.reviseDesktop.printToPdf(`${activeDoc.slug || 'document'}.pdf`);
+          if (res.saved) notify('Saved PDF');
+        } else {
+          window.print();
+        }
+      } catch {
+        notify('Could not print or save the PDF.');
       }
     },
-    [viewMode, activeDoc, notify, prefs.previewColumns, updatePrefs],
+    [activeDoc, closeModal, notify, updatePrefs],
   );
+
+  const insertSnippet = useCallback((snippet: string, cursorOffset?: number) => {
+    if (editorRef.current) {
+      flushSync(closeModal);
+      editorRef.current?.insertSnippet(snippet, cursorOffset);
+    } else if (activeDoc) {
+      const { body } = activeDoc;
+      const separator = !body || body.endsWith('\n\n') ? '' : body.endsWith('\n') ? '\n' : '\n\n';
+      const insertion = snippet.replace(/^\n/, '');
+      const base = body + separator;
+      flushSync(() => {
+        handleChangeBody(base + insertion);
+        closeModal();
+        setViewMode('write');
+      });
+      const editor = shellRef.current?.querySelector<HTMLElement>('.cm-editor');
+      if (editor) {
+        const offset = cursorOffset === undefined ? insertion.length :
+          Math.max(0, cursorOffset - (snippet.length - insertion.length));
+        const view = EditorView.findFromDOM(editor);
+        view?.dispatch({
+          selection: { anchor: base.length + offset },
+          scrollIntoView: true,
+        });
+        view?.focus();
+      }
+    }
+  }, [activeDoc, closeModal, handleChangeBody]);
 
   const cycleColorScheme = useCallback(() => {
     const order: ColorScheme[] = ['dark', 'light', 'system'];
@@ -414,41 +782,40 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (!activeDoc || e.defaultPrevented) return;
       if (e.key === 'Escape') {
-        if (menuOpen) setMenuOpen(false);
-        else if (viewMode === 'preview' && !exportOpen && !storageOpen && !docModalOpen && !paletteOpen) {
-          setViewMode('write');
-        }
+        if (modal) return;
+        if (menuOpen) closeMenu(true);
+        else if (viewMode === 'preview') setViewMode('write');
         return;
       }
 
-      const mod = e.metaKey || e.ctrlKey;
-      if (!mod) return;
+      if (!e.metaKey && !e.ctrlKey) return;
+      const key = e.key.toLowerCase();
+      if (key !== 'k' && key !== 'e' && key !== 's' && !(key === 'p' && e.shiftKey)) return;
+      e.preventDefault();
+      if (modal || restoringVault.current) return;
 
-      if (e.key.toLowerCase() === 'k') {
-        e.preventDefault();
-        setPaletteOpen((v) => !v);
-      } else if (e.key.toLowerCase() === 'e') {
-        e.preventDefault();
-        setExportOpen(true);
-      } else if (e.shiftKey && e.key.toLowerCase() === 'p') {
-        e.preventDefault();
+      if (key === 'k') {
+        openModal('palette');
+      } else if (key === 'e') {
+        openModal('export');
+      } else if (key === 'p') {
         setViewMode((m) => (m === 'write' ? 'preview' : 'write'));
-      } else if (e.key.toLowerCase() === 's') {
-        e.preventDefault();
-        if (activeDoc) {
-          persistDocument(activeDoc, true);
-          notify('Saved locally');
-        }
+        closeMenu();
+      } else {
+        void persistDocument(activeDoc, true)?.then(() => notify('Saved locally'), () => {});
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeDoc, persistDocument, notify, menuOpen, viewMode, exportOpen, storageOpen, docModalOpen, paletteOpen]);
+  }, [activeDoc, closeMenu, menuOpen, modal, notify, openModal, persistDocument, viewMode]);
 
   useEffect(() => {
     if (!window.reviseDesktop?.onMenuAction) return;
     return window.reviseDesktop.onMenuAction((action) => {
+      if (restoringVault.current || !activeDoc) return;
+      if (modal && action !== 'new-document' && action !== 'import-markdown') return;
       switch (action) {
         case 'new-document':
           handleNewDocument();
@@ -457,19 +824,19 @@ export const App: React.FC = () => {
           void handleOpenMarkdown();
           break;
         case 'open-export':
-          setExportOpen(true);
+          openModal('export');
           break;
         case 'open-details':
-          setDocModalOpen(true);
+          openModal('document');
           break;
         case 'open-storage':
-          setStorageOpen(true);
+          openModal('storage');
           break;
         case 'print-pdf':
           void handlePrintPdf();
           break;
         case 'open-palette':
-          setPaletteOpen(true);
+          openModal('palette');
           break;
         case 'mode-write':
           setViewMode('write');
@@ -481,11 +848,16 @@ export const App: React.FC = () => {
           break;
       }
     });
-  }, [handleNewDocument, handleOpenMarkdown, handlePrintPdf]);
+  }, [activeDoc, handleNewDocument, handleOpenMarkdown, handlePrintPdf, modal, openModal]);
 
   const bibEntries = useMemo(
     () => (activeDoc ? parseBibtex(activeDoc.bibtex) : []),
     [activeDoc?.bibtex],
+  );
+
+  const otherDocuments = useMemo(
+    () => documents.filter((doc) => doc.id !== activeDocId),
+    [documents, activeDocId],
   );
 
   const paletteCommands = useMemo<PaletteCommand[]>(() => {
@@ -502,19 +874,19 @@ export const App: React.FC = () => {
         category: 'Export',
         label: 'Export LaTeX (.tex / .zip), Markdown, or PDF',
         shortcut: '⌘E',
-        run: () => setExportOpen(true),
+        run: () => openModal('export'),
       },
       {
         id: 'details',
         category: 'Document',
         label: 'Document Details, Authors, Abstract, BibTeX & Snapshots',
-        run: () => setDocModalOpen(true),
+        run: () => openModal('document'),
       },
       {
         id: 'storage',
         category: 'Storage',
         label: 'Local Storage Layers, Disk Folder Sync & Vault Backup',
-        run: () => setStorageOpen(true),
+        run: () => openModal('storage'),
       },
       {
         id: 'new',
@@ -528,6 +900,12 @@ export const App: React.FC = () => {
         label: 'Open Local .md File…',
         run: () => void handleOpenMarkdown(),
       },
+      ...otherDocuments.map((doc) => ({
+        id: `switch-${doc.id}`,
+        category: 'Document',
+        label: `Switch to: ${doc.metadata.title || 'Untitled'}`,
+        run: () => switchDocument(doc.id),
+      })),
       {
         id: 'snapshot',
         category: 'History',
@@ -564,27 +942,27 @@ export const App: React.FC = () => {
         label: 'Insert Numbered Display Equation',
         shortcut: '⌘⇧M',
         run: () =>
-          editorRef.current?.insertSnippet('\n$$\n\\label{eq:new}\n$$\n', 4),
+          insertSnippet('\n$$\n\\label{eq:new}\n$$\n', 4),
       },
       {
         id: 'ins-thm',
         category: 'Insert',
         label: 'Insert Theorem Block',
         run: () =>
-          editorRef.current?.insertSnippet('\n::: theorem {#thm:main "Title"}\n\n:::\n', 35),
+          insertSnippet('\n::: theorem {#thm:main "Title"}\n\n:::\n', 33),
       },
       {
         id: 'ins-proof',
         category: 'Insert',
         label: 'Insert Proof Block',
-        run: () => editorRef.current?.insertSnippet('\n::: proof\n\n:::\n', 11),
+        run: () => insertSnippet('\n::: proof\n\n:::\n', 11),
       },
       {
         id: 'ins-table',
         category: 'Insert',
         label: 'Insert Booktabs Table',
         run: () =>
-          editorRef.current?.insertSnippet(
+          insertSnippet(
             '\n| Method | Score |\n| :--- | ---: |\n| Baseline | 82.1 |\n| **Ours** | **86.4** |\nTable: Results. {#tab:results}\n',
           ),
       },
@@ -599,11 +977,30 @@ export const App: React.FC = () => {
     handleCreateSnapshot,
     handleNewDocument,
     handleOpenMarkdown,
+    insertSnippet,
+    openModal,
+    otherDocuments,
+    switchDocument,
     updatePrefs,
   ]);
 
-  if (!booted || !activeDoc) {
-    return null;
+  if (bootStatus === 'loading') {
+    return <div className="app-recovery" role="status">Opening local documents…</div>;
+  }
+
+  if (bootStatus === 'failed' || !activeDoc) {
+    return (
+      <div className="app-recovery" role="alert">
+        <p>Could not open your local documents.</p>
+        <button className="btn-accent" onClick={() => {
+          bootRequest.current = null;
+          setBootStatus('loading');
+          setBootAttempt((attempt) => attempt + 1);
+        }}>
+          Retry
+        </button>
+      </div>
+    );
   }
 
   const isElectronMac =
@@ -612,8 +1009,9 @@ export const App: React.FC = () => {
 
   return (
     <div
+      ref={shellRef}
       className={`app-shell${isElectronMac ? ' is-electron-mac' : ''}`}
-      onClick={() => menuOpen && setMenuOpen(false)}
+      onClick={() => menuOpen && closeMenu()}
     >
       {/* Subtle macOS window drag region across the very top */}
       {isElectronMac && <div className="mac-drag-strip no-print" />}
@@ -625,7 +1023,11 @@ export const App: React.FC = () => {
         style={{ display: 'none' }}
         onChange={(e) => {
           const f = e.target.files?.[0];
-          if (f) void f.text().then((txt) => handleImportMarkdownText(f.name, txt));
+          if (f) {
+            void f.text().then((txt) => handleImportMarkdownText(f.name, txt)).catch(() => {
+              notify('Could not open the Markdown file.');
+            });
+          }
           e.target.value = '';
         }}
       />
@@ -647,7 +1049,7 @@ export const App: React.FC = () => {
             <button
               type="button"
               className="ghost-btn"
-              onClick={() => setExportOpen(true)}
+              onClick={(event) => openModal('export', event.currentTarget)}
               title="Export LaTeX / Markdown / PDF (⌘E)"
             >
               <Download size={14} />
@@ -672,24 +1074,26 @@ export const App: React.FC = () => {
 
             <div style={{ position: 'relative' }} onClick={(e) => e.stopPropagation()}>
               <button
+                ref={moreButtonRef}
                 type="button"
                 className="ghost-icon-btn"
-                onClick={() => setMenuOpen((v) => !v)}
+                onClick={(event) => {
+                  event.currentTarget.focus();
+                  setMenuOpen((v) => !v);
+                }}
                 aria-label="More Options"
+                aria-expanded={menuOpen}
                 title="More Options"
               >
                 <MoreHorizontal size={15} />
               </button>
 
               {menuOpen && (
-                <div className="zen-popover-menu" role="menu">
+                <div ref={moreMenuRef} className="zen-popover-menu" role="menu">
                   <button
                     type="button"
                     className="zen-menu-item"
-                    onClick={() => {
-                      setMenuOpen(false);
-                      setDocModalOpen(true);
-                    }}
+                    onClick={() => openModal('document')}
                   >
                     <SlidersHorizontal size={13} />
                     <span>Document Details &amp; BibTeX…</span>
@@ -697,10 +1101,7 @@ export const App: React.FC = () => {
                   <button
                     type="button"
                     className="zen-menu-item"
-                    onClick={() => {
-                      setMenuOpen(false);
-                      setStorageOpen(true);
-                    }}
+                    onClick={() => openModal('storage')}
                   >
                     <HardDrive size={13} />
                     <span>
@@ -713,7 +1114,10 @@ export const App: React.FC = () => {
                   <button
                     type="button"
                     className="zen-menu-item"
-                    onClick={() => void handleOpenMarkdown()}
+                    onClick={() => {
+                      closeMenu(true);
+                      void handleOpenMarkdown();
+                    }}
                   >
                     <Upload size={13} />
                     <span>Open .md File…</span>
@@ -722,7 +1126,7 @@ export const App: React.FC = () => {
                     type="button"
                     className="zen-menu-item"
                     onClick={() => {
-                      setMenuOpen(false);
+                      closeMenu(true);
                       void handleConnectFolder();
                     }}
                   >
@@ -732,18 +1136,40 @@ export const App: React.FC = () => {
                   <button
                     type="button"
                     className="zen-menu-item"
-                    onClick={handleNewDocument}
+                    onClick={() => {
+                      closeMenu(true);
+                      handleNewDocument();
+                    }}
                   >
                     <FilePlus2 size={13} />
                     <span>New Document</span>
                   </button>
+                  {otherDocuments.length > 0 && (
+                    <>
+                      <div className="zen-menu-sep" />
+                      <div className="zen-menu-label">Switch Document</div>
+                      {otherDocuments.map((doc) => (
+                        <button
+                          key={doc.id}
+                          type="button"
+                          className="zen-menu-item"
+                          onClick={() => {
+                            closeMenu(true);
+                            switchDocument(doc.id);
+                          }}
+                        >
+                          {doc.metadata.title || 'Untitled'}
+                        </button>
+                      ))}
+                    </>
+                  )}
                   <div className="zen-menu-sep" />
                   <button
                     type="button"
                     className="zen-menu-item"
                     onClick={() => {
                       setRawMode((v) => !v);
-                      setMenuOpen(false);
+                      closeMenu(true);
                     }}
                   >
                     <FileCode size={13} />
@@ -752,10 +1178,7 @@ export const App: React.FC = () => {
                   <button
                     type="button"
                     className="zen-menu-item"
-                    onClick={() => {
-                      setMenuOpen(false);
-                      setPaletteOpen(true);
-                    }}
+                    onClick={() => openModal('palette')}
                   >
                     <Command size={13} />
                     <span>Command Palette</span>
@@ -766,98 +1189,118 @@ export const App: React.FC = () => {
             </div>
           </nav>
 
-          <ReviseEditor
-            ref={editorRef}
-            documentId={activeDoc.id}
-            body={activeDoc.body}
-            bibliographyStyle={activeDoc.metadata.bibliographyStyle || 'authoryear'}
-            bibEntries={bibEntries}
-            assets={assets}
-            fontSizePx={prefs.fontSizePx}
-            rawMode={rawMode}
-            onChangeBody={handleChangeBody}
-            onDropImageFile={handleUploadAssetFile}
-          />
+          <SurfaceBoundary
+            key={activeDoc.id}
+            name="editor"
+            recovery={{ label: 'Open Preview', run: () => setViewMode('preview') }}
+          >
+            <ReviseEditor
+              ref={editorRef}
+              documentId={activeDoc.id}
+              body={activeDoc.body}
+              bibliographyStyle={activeDoc.metadata.bibliographyStyle || 'authoryear'}
+              bibEntries={bibEntries}
+              assets={assets}
+              fontSizePx={prefs.fontSizePx}
+              rawMode={rawMode}
+              onChangeBody={handleChangeBody}
+              onDropImageFile={handleUploadAssetFile}
+            />
+          </SurfaceBoundary>
         </>
       ) : (
-        <PaperPreview
-          document={activeDoc}
-          bibEntries={bibEntries}
-          assets={assets}
-          columns={prefs.previewColumns}
-          onChangeColumns={(cols) => updatePrefs({ previewColumns: cols })}
-          resolvedDark={resolvedDark}
-          alwaysLightPaper={prefs.previewAlwaysLightPaper}
-          onToggleAlwaysLightPaper={() =>
-            updatePrefs({ previewAlwaysLightPaper: !prefs.previewAlwaysLightPaper })
-          }
-          onBackToWrite={() => setViewMode('write')}
-          onOpenExport={() => setExportOpen(true)}
-          onPrintPdf={() => void handlePrintPdf()}
-        />
+        <SurfaceBoundary
+          key={activeDoc.id}
+          name="preview"
+          recovery={{ label: 'Back to Write', run: () => setViewMode('write') }}
+        >
+          <PaperPreview
+            document={activeDoc}
+            bibEntries={bibEntries}
+            assets={assets}
+            columns={prefs.previewColumns}
+            onChangeColumns={(cols) => updatePrefs({ previewColumns: cols })}
+            resolvedDark={resolvedDark}
+            alwaysLightPaper={prefs.previewAlwaysLightPaper}
+            onToggleAlwaysLightPaper={() =>
+              updatePrefs({ previewAlwaysLightPaper: !prefs.previewAlwaysLightPaper })
+            }
+            onBackToWrite={() => setViewMode('write')}
+            onOpenExport={(trigger) => openModal('export', trigger)}
+            onPrintPdf={() => void handlePrintPdf()}
+          />
+        </SurfaceBoundary>
       )}
 
-      {docModalOpen && (
-        <DocumentModal
-          document={activeDoc}
-          bibEntries={bibEntries}
-          assets={assets}
-          snapshots={snapshots}
-          onChangeMetadata={handleChangeMetadata}
-          onChangeBibtex={handleChangeBibtex}
-          onInsertCitation={(key) => {
-            editorRef.current?.insertSnippet(`[@${key}]`);
-            notify(`Inserted [@${key}]`);
-          }}
-          onUploadAsset={(f) => void handleUploadAssetFile(f)}
-          onInsertFigure={(filename) => {
-            const slug = filename
-              .replace(/^figures\//, '')
-              .replace(/\.[^.]+$/, '')
-              .replace(/[^a-z0-9-]/gi, '-');
-            editorRef.current?.insertSnippet(
-              `\n![Figure caption](${filename}){#fig:${slug} width=85%}\n`,
-            );
-          }}
-          onDeleteAsset={(id) => void handleDeleteAsset(id)}
-          onCreateSnapshot={(label) => void handleCreateSnapshot(label)}
-          onRestoreSnapshot={(snap) => void handleRestoreSnapshot(snap)}
-          onDeleteSnapshot={(id) => void handleDeleteSnapshot(id)}
-          onClose={() => setDocModalOpen(false)}
-        />
-      )}
+      {modal && (
+        <SurfaceBoundary key={modal} name={MODAL_NAMES[modal]} onClose={closeModal}>
+          {modal === 'document' && (
+            <DocumentModal
+              document={activeDoc}
+              bibEntries={bibEntries}
+              assets={assets}
+              snapshots={snapshots}
+              onChangeMetadata={handleChangeMetadata}
+              onChangeBibtex={handleChangeBibtex}
+              onInsertCitation={(key) => {
+                insertSnippet(`[@${key}]`);
+                notify(`Inserted [@${key}]`);
+              }}
+              onUploadAsset={(f) => void handleUploadAssetFile(f)}
+              onInsertFigure={(filename) => {
+                const slug = filename
+                  .replace(/^figures\//, '')
+                  .replace(/\.[^.]+$/, '')
+                  .replace(/[^a-z0-9-]/gi, '-');
+                insertSnippet(
+                  `\n![Figure caption](${filename}){#fig:${slug} width=85%}\n`,
+                );
+              }}
+              onDeleteAsset={(id) => void handleDeleteAsset(id)}
+              onCreateSnapshot={(label) => void handleCreateSnapshot(label)}
+              onRestoreSnapshot={(snap) => void handleRestoreSnapshot(snap)}
+              onDeleteSnapshot={(id) => void handleDeleteSnapshot(id)}
+              onClose={closeModal}
+            />
+          )}
 
-      {exportOpen && (
-        <ExportModal
-          document={activeDoc}
-          assets={assets}
-          initialColumns={prefs.previewColumns}
-          onClose={() => setExportOpen(false)}
-          onPrintPdf={(cols) => void handlePrintPdf(cols)}
-          onNotify={notify}
-        />
-      )}
+          {modal === 'export' && (
+            <ExportModal
+              document={activeDoc}
+              assets={assets}
+              initialColumns={prefs.previewColumns}
+              onClose={closeModal}
+              onPrintPdf={(cols) => void handlePrintPdf(cols)}
+              onNotify={notify}
+            />
+          )}
 
-      {storageOpen && (
-        <StorageModal
-          health={health}
-          onConnectFolder={() => void handleConnectFolder()}
-          onReconnectFolder={() =>
-            void storageManager.reconnectDiskFolder().then((ok) => {
-              if (ok) notify('Reconnected local folder');
-            })
-          }
-          onDisconnectFolder={() =>
-            void storageManager.disconnectDiskFolder().then(() => notify('Disconnected folder'))
-          }
-          onExportVault={() => void handleExportVault()}
-          onImportVault={(f) => void handleImportVault(f)}
-          onClose={() => setStorageOpen(false)}
-        />
-      )}
+          {modal === 'storage' && (
+            <StorageModal
+              health={health}
+              onConnectFolder={() => void handleConnectFolder()}
+              onReconnectFolder={() =>
+                void storageManager.reconnectDiskFolder().then(
+                  (ok) => notify(ok ? 'Reconnected local folder' : 'Could not reconnect the local folder.'),
+                  () => notify('Could not reconnect the local folder.'),
+                )
+              }
+              onDisconnectFolder={() =>
+                void storageManager.disconnectDiskFolder().then(
+                  () => notify('Disconnected folder'),
+                  () => notify('Could not disconnect the local folder.'),
+                )
+              }
+              onExportVault={() => void handleExportVault()}
+              onImportVault={handleImportVault}
+              onClose={closeModal}
+            />
+          )}
 
-      {paletteOpen && (
-        <CommandPalette commands={paletteCommands} onClose={() => setPaletteOpen(false)} />
+          {modal === 'palette' && (
+            <CommandPalette commands={paletteCommands} onClose={closeModal} />
+          )}
+        </SurfaceBoundary>
       )}
 
       {toast && (
