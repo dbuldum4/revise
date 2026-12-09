@@ -55,6 +55,7 @@ const MAX_CACHE = 1000;
 export function stripMathLabels(tex: string): string {
   return tex
     .replace(/\\label\{[^}]*\}/g, '')
+    .replace(/\\tag\*\{\}/g, '')
     .replace(/\\nonumber\b/g, '')
     .replace(/\\notag\b/g, '')
     .trim();
@@ -63,6 +64,10 @@ export function stripMathLabels(tex: string): string {
 export function extractMathLabel(tex: string): string | undefined {
   const m = tex.match(/\\label\{([^}]+)\}/);
   return m ? m[1].trim() : undefined;
+}
+
+export function getDisplayMathEnvironment(tex: string): string | undefined {
+  return tex.match(/^\\begin\{((?:align|equation|gather|multline)\*?)\}/)?.[1];
 }
 
 export function isUnnumberedMath(tex: string): boolean {
@@ -90,8 +95,8 @@ export function renderKatex(
       .replace(/\\end\{equation\*?\}/g, '')
       .replace(/\\begin\{align\*?\}/g, '\\begin{aligned}')
       .replace(/\\end\{align\*?\}/g, '\\end{aligned}')
-      .replace(/\\begin\{gather\*?\}/g, '\\begin{gathered}')
-      .replace(/\\end\{gather\*?\}/g, '\\end{gathered}')
+      .replace(/\\begin\{(?:gather|multline)\*?\}/g, '\\begin{gathered}')
+      .replace(/\\end\{(?:gather|multline)\*?\}/g, '\\end{gathered}')
       .trim();
   }
 

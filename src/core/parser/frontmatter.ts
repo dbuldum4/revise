@@ -1,5 +1,6 @@
-import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
+import { parseDocument as parseYaml, stringify as stringifyYaml } from 'yaml';
 import type { Author, PaperMetadata } from '../../types/document';
+import { stripFencedCode } from './markdownAst';
 
 export const DEFAULT_METADATA: PaperMetadata = {
   title: 'Untitled Document',
@@ -21,11 +22,13 @@ export function parseFrontmatterDocument(rawMarkdown: string): {
   metadata: PaperMetadata;
   body: string;
 } {
-  const normalized = rawMarkdown.replace(/\r\n/g, '\n');
-  const match = normalized.match(/^---\n([\s\S]*?)\n---\n?([\s\S]*)$/);
+  const normalized = rawMarkdown.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
+  const opening = normalized.match(/^---[ \t]*\n/);
+  const afterOpening = opening ? normalized.slice(opening[0].length) : '';
+  const closing = afterOpening.match(/^---[ \t]*(?:\n|$)/m);
 
-  if (!match) {
-    const h1 = normalized.match(/^#\s+(.+)$/m);
+  if (!closing) {
+    const h1 = stripFencedCode(normalized).match(/^ {0,3}#[ \t]+(.+)$/m);
     return {
       metadata: {
         ...DEFAULT_METADATA,
@@ -35,18 +38,10 @@ export function parseFrontmatterDocument(rawMarkdown: string): {
     };
   }
 
-  const yamlSource = match[1];
-  const body = match[2].replace(/^\n+/, '');
-
-  let parsed: Record<string, unknown> = {};
-  try {
-    const raw = parseYaml(yamlSource);
-    if (raw && typeof raw === 'object') {
-      parsed = raw as Record<string, unknown>;
-    }
-  } catch {
-    // Graceful fallback if frontmatter YAML is malformed
-  }
+  const closingIndex = closing.index!;
+  const yamlSource = afterOpening.slice(0, closingIndex);
+  const body = afterOpening.slice(closingIndex + closing[0].length).replace(/^(?:[ \t]*\n)+/, '');
+  const parsed = readMetadata(yamlSource);
 
   const authors = normalizeAuthors(parsed.authors);
   const metadata: PaperMetadata = {
@@ -67,8 +62,41 @@ export function parseFrontmatterDocument(rawMarkdown: string): {
   return { metadata, body };
 }
 
+function readMetadata(source: string): Record<string, unknown> {
+  const document = parseYaml(source);
+  let recovered: Record<string, unknown> = {};
+  try {
+    const value: unknown = document.toJS();
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      recovered = value as Record<string, unknown>;
+    }
+    if (document.errors.length === 0) return recovered;
+  } catch {
+    // Unresolved aliases can prevent converting the whole document.
+  }
+  // A malformed value can consume subsequent keys. Re-read intact top-level fields.
+  const keys = Array.from(source.matchAll(/^[a-zA-Z]\w*:/gm));
+  for (const [index, match] of keys.entries()) {
+    const field = parseYaml(source.slice(match.index, keys[index + 1]?.index));
+    if (field.errors.length) continue;
+    try {
+      Object.assign(recovered, field.toJS());
+    } catch {
+      // A field that depends on an alias outside its own YAML fragment can only be read above.
+    }
+  }
+  return recovered;
+}
+
+function normalizeBoolean(value: unknown): boolean {
+  return typeof value === 'string' ? value.trim().toLowerCase() === 'true' : Boolean(value);
+}
+
 function normalizeAuthors(input: unknown): Author[] {
-  if (!Array.isArray(input) || input.length === 0) {
+  if (typeof input === 'string' && input.trim()) {
+    return [{ name: input.trim(), affiliation: '' }];
+  }
+  if (!Array.isArray(input)) {
     return DEFAULT_METADATA.authors.map((a) => ({ ...a }));
   }
 
@@ -83,8 +111,8 @@ function normalizeAuthors(input: unknown): Author[] {
           name: typeof obj.name === 'string' ? obj.name : 'Author',
           affiliation: typeof obj.affiliation === 'string' ? obj.affiliation : '',
           email: typeof obj.email === 'string' ? obj.email : undefined,
-          equalContribution: Boolean(obj.equalContribution),
-          corresponding: Boolean(obj.corresponding),
+          equalContribution: normalizeBoolean(obj.equalContribution),
+          corresponding: normalizeBoolean(obj.corresponding),
         };
       }
       return null;
@@ -110,5 +138,5 @@ export function serializeFrontmatterDocument(metadata: PaperMetadata, body: stri
   };
 
   const yamlText = stringifyYaml(frontmatterObj, { lineWidth: 100 }).trim();
-  return `---\n${yamlText}\n---\n\n${body.trimStart()}`;
+  return `---\n${yamlText}\n---\n\n${body.replace(/^(?:[ \t]*\r?\n)+/, '')}`;
 }

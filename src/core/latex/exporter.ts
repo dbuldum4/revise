@@ -3,6 +3,7 @@ import type { Author, LocalAsset, PaperDocument } from '../../types/document';
 import {
   DIRECTIVE_DISPLAY_NAMES,
   NUMBERED_DIRECTIVES,
+  formatLabelTarget,
   parseAcademicMarkdown,
   parseBibtex,
   parseInlines,
@@ -12,7 +13,7 @@ import {
   type InlineNode,
   type ParsedDocument,
 } from '../parser';
-import { ML_PREAMBLE_MACRO_DEFS } from '../utils/katex';
+import { getDisplayMathEnvironment, ML_PREAMBLE_MACRO_DEFS } from '../utils/katex';
 import { resolveFigureWidthLatex } from '../utils/figureWidth';
 
 export interface LatexExportOptions {
@@ -29,22 +30,37 @@ export interface LatexExportResult {
 }
 
 export function escapeLatex(text: string): string {
-  let out = text
+  return escapeLatexCharacters(text
     .replace(/(^|[\s([{-])"(\S)/g, "$1``$2")
-    .replace(/"/g, "''");
+    .replace(/"/g, "''")
+    .replace(/—/g, '---')
+    .replace(/–/g, '--'));
+}
 
-  out = out
-    .replace(/\\/g, '\\textbackslash{}')
-    .replace(/([&%$#_{}])/g, '\\$1')
-    .replace(/~/g, '\\textasciitilde{}')
-    .replace(/\^/g, '\\textasciicircum{}');
+function escapeLatexCharacters(text: string): string {
+  return text.replace(/[\\&%$#_{}~^]/g, (character) => {
+    switch (character) {
+      case '\\': return '\\textbackslash{}';
+      case '~': return '\\textasciitilde{}';
+      case '^': return '\\textasciicircum{}';
+      default: return '\\' + character;
+    }
+  });
+}
 
-  out = out.replace(/—/g, '---').replace(/–/g, '--');
-  return out;
+function escapeLatexCode(text: string): string {
+  return escapeLatexCharacters(text).replace(/"/g, '\\textquotedbl{}')
+    .replace(/`/g, '\\textasciigrave{}');
 }
 
 export function escapeLatexUrl(url: string): string {
-  return url.replace(/%/g, '\\%').replace(/#/g, '\\#');
+  return url.replace(/[{}\\]/g, (character) => encodeURIComponent(character))
+    .replace(/[%#]/g, '\\$&')
+    .replace(/\$/g, () => '\\string$');
+}
+
+function escapeOptionalArgument(text: string): string {
+  return escapeLatex(text).replace(/[\[\]]/g, '{$&}');
 }
 
 function detectUsedMathMacros(source: string): string[] {
@@ -76,14 +92,14 @@ function formatAuthors(authors: Author[]): string {
 
 function buildTheoremPreamble(usedDirectives: Set<DirectiveKind>): string {
   const needed = Array.from(usedDirectives).filter(
-    (d) => NUMBERED_DIRECTIVES.has(d) && d !== 'algorithm',
+    (d) => NUMBERED_DIRECTIVES.has(d),
   );
   if (needed.length === 0) return '';
 
   const plainKinds = needed.filter((d) =>
     ['theorem', 'lemma', 'proposition', 'corollary'].includes(d),
   );
-  const defKinds = needed.filter((d) => ['definition', 'assumption', 'example'].includes(d));
+  const defKinds = needed.filter((d) => ['definition', 'assumption', 'example', 'algorithm'].includes(d));
   const remarkKinds = needed.filter((d) => d === 'remark');
 
   const lines: string[] = [];
@@ -108,26 +124,68 @@ function buildTheoremPreamble(usedDirectives: Set<DirectiveKind>): string {
   return lines.join('\n');
 }
 
-function renderInlinesToLatex(nodes: InlineNode[], parsed: ParsedDocument): string {
+interface RenderState {
+  parsed: ParsedDocument;
+  warnings: Set<string>;
+  footnotesInProgress: Set<string>;
+  emittedAppendix: boolean;
+  columns: 1 | 2;
+  protectedListing: string;
+  needsProtectedListing: boolean;
+  needsSpecialGraphicPath: boolean;
+  needsListStart: boolean;
+}
+
+// Use only languages shipped with listings. Other fences still render as plain listings.
+const LISTINGS_LANGUAGES = new Map(Object.entries({
+  c: 'C', cpp: 'C++', 'c++': 'C++', 'c#': '{[Sharp]C}', csharp: '{[Sharp]C}', cs: '{[Sharp]C}',
+  python: 'Python', py: 'Python', bash: 'bash', sh: 'sh', shell: 'sh',
+  java: 'Java', ruby: 'Ruby', rb: 'Ruby', lua: '{[5.3]Lua}', perl: 'Perl', matlab: 'Matlab',
+  html: 'HTML', xml: 'XML', sql: 'SQL', tex: 'TeX', latex: '{[LaTeX]TeX}',
+}));
+
+function renderGraphic(src: string, state: RenderState, width?: string): string {
+  if (/\.svg(?:[?#].*)?$/i.test(src)) {
+    state.warnings.add(`Figure "${src}" uses SVG, which pdfLaTeX cannot include directly. Convert it to PDF or PNG.`);
+    return `\\fbox{\\texttt{${escapeLatex(src)}}}`;
+  }
+  if (/[\\{}%#$~^"]/.test(src)) {
+    state.needsSpecialGraphicPath = true;
+    const path = src.replace(/[\\{}%#$~^"]/g, '\\RevisePathChar{\\$&}');
+    return `\\ReviseIncludeGraphics{${width ?? ''}}{${path}}`;
+  }
+  const options = width ? `[width=${width}]` : '';
+  return `\\includegraphics${options}{${src}}`;
+}
+
+function renderInlinesToLatex(nodes: InlineNode[], state: RenderState): string {
   return nodes
     .map((node) => {
       switch (node.type) {
         case 'text':
           return escapeLatex(node.value);
         case 'strong':
-          return `\\textbf{${renderInlinesToLatex(node.children, parsed)}}`;
+          return `\\textbf{${renderInlinesToLatex(node.children, state)}}`;
         case 'emphasis':
-          return `\\emph{${renderInlinesToLatex(node.children, parsed)}}`;
+          return `\\emph{${renderInlinesToLatex(node.children, state)}}`;
         case 'strikethrough':
-          return `\\sout{${renderInlinesToLatex(node.children, parsed)}}`;
+          return `\\sout{${renderInlinesToLatex(node.children, state)}}`;
         case 'code':
-          return `\\texttt{${escapeLatex(node.value)}}`;
+          return `\\texttt{${escapeLatexCode(node.value)}}`;
         case 'mathInline':
-          return `$${node.tex}$`;
+          return node.tex.trim() ? `$${node.tex}$` : '';
         case 'link': {
-          const text = renderInlinesToLatex(node.text, parsed);
+          const text = renderInlinesToLatex(node.text, state);
+          // Strip URL controls for scheme detection, matching how readers normalize URLs.
+          const scheme = node.url.replace(/[\u0000-\u0020]/g, '');
+          if (/^(?:javascript|data|vbscript):/i.test(scheme)) {
+            state.warnings.add('An unsupported link scheme was omitted from the LaTeX export.');
+            return text;
+          }
           return `\\href{${escapeLatexUrl(node.url)}}{${text}}`;
         }
+        case 'image':
+          return renderGraphic(node.src, state);
         case 'citation': {
           const cmd =
             node.command === 'citet'
@@ -135,21 +193,43 @@ function renderInlinesToLatex(nodes: InlineNode[], parsed: ParsedDocument): stri
               : node.command === 'citep'
                 ? '\\citep'
                 : '\\cite';
-          const opt = node.locator ? `[${escapeLatex(node.locator)}]` : '';
-          return `${cmd}${opt}{${node.keys.join(', ')}}`;
+          const opt = node.prenote !== undefined
+            ? `[${escapeOptionalArgument(node.prenote)}][${escapeOptionalArgument(node.locator ?? '')}]`
+            : node.locator ? `[${escapeOptionalArgument(node.locator)}]` : '';
+          return `${cmd}${opt}{${node.keys.join(',')}}`;
         }
         case 'ref': {
-          const target = parsed.labels.get(node.label);
-          if (node.isEqRef || node.label.startsWith('eq:')) {
+          const target = state.parsed.labels.get(node.label);
+          if (!target) state.warnings.add(`Reference "${node.label}" has no matching label.`);
+          if (target?.number === '') {
+            return target.kind === 'equation'
+              ? `\\hyperref[${node.label}]{${escapeLatex(formatLabelTarget(target))}}`
+              : `\\hyperlink{${node.label}}{${escapeLatex(formatLabelTarget(target))}}`;
+          }
+          if (node.isEqRef || target?.kind === 'equation' || node.label.startsWith('eq:')) {
             return `Eq.~\\eqref{${node.label}}`;
           }
           const prefix = target?.prefix ? `${target.prefix}~` : '';
           return `${prefix}\\ref{${node.label}}`;
         }
         case 'footnoteRef': {
-          const fn = parsed.footnotes.get(node.id);
-          if (!fn) return '';
-          return `\\footnote{${renderInlinesToLatex(fn.children, parsed)}}`;
+          const fn = state.parsed.footnotes.get(node.id);
+          if (!fn) {
+            state.warnings.add(`Footnote "${node.id}" is referenced but has no definition.`);
+            return escapeLatex(`[^${node.id}]`);
+          }
+          if (state.footnotesInProgress.has(node.id)) {
+            state.warnings.add(`Footnote "${node.id}" has a circular reference.`);
+            return escapeLatex(`[^${node.id}]`);
+          }
+          if (state.footnotesInProgress.size >= 32) {
+            state.warnings.add(`Footnote "${node.id}" exceeds the supported nesting depth.`);
+            return escapeLatex(`[^${node.id}]`);
+          }
+          state.footnotesInProgress.add(node.id);
+          const text = renderInlinesToLatex(fn.children, state);
+          state.footnotesInProgress.delete(node.id);
+          return `\\footnote{${text}}`;
         }
       }
     })
@@ -161,11 +241,7 @@ function widthToLatex(width: string | undefined, columns: 1 | 2): string {
   return resolveFigureWidthLatex(width, columns);
 }
 
-function renderBlocksToLatex(
-  blocks: BlockNode[],
-  parsed: ParsedDocument,
-  state: { emittedAppendix: boolean; columns: 1 | 2 },
-): string {
+function renderBlocksToLatex(blocks: BlockNode[], state: RenderState): string {
   const parts: string[] = [];
 
   for (const block of blocks) {
@@ -185,38 +261,40 @@ function renderBlocksToLatex(
               : block.level === 3
                 ? 'subsubsection'
                 : 'paragraph';
-        const titleTex = renderInlinesToLatex(block.children, parsed);
+        const titleTex = renderInlinesToLatex(block.children, state);
         const labelLine = block.label ? `\n\\label{${block.label}}` : '';
         parts.push(`${prefix}\\${cmd}{${titleTex}}${labelLine}`);
         break;
       }
 
-      case 'paragraph':
-        parts.push(renderInlinesToLatex(block.children, parsed));
+      case 'paragraph': {
+        const text = renderInlinesToLatex(block.children, state);
+        parts.push(block.label ? `\\hypertarget{${block.label}}{${text}}` : text);
         break;
+      }
 
       case 'mathBlock': {
-        const trimmed = block.tex.trim();
-        const hasEnv = /^\\begin\{(align\*?|equation\*?|gather\*?|multline\*?)\}/.test(trimmed);
-        if (hasEnv) {
-          if (block.label && !trimmed.includes('\\label{')) {
-            parts.push(
-              trimmed.replace(/(\\end\{[a-zA-Z*]+\})\s*$/, `\\label{${block.label}}\n$1`),
-            );
-          } else {
-            parts.push(trimmed);
-          }
-        } else if (block.unnumbered) {
-          parts.push(`\\[\n  ${trimmed}\n\\]`);
+        const tex = block.tex.trim() || '\\;';
+        if (getDisplayMathEnvironment(tex)) {
+          parts.push(tex);
         } else {
-          const labelStr = block.label ? `\\label{${block.label}}\n  ` : '';
-          parts.push(`\\begin{equation}\n  ${labelStr}${trimmed}\n\\end{equation}`);
+          if (block.unnumbered && !block.label) {
+            parts.push('\\[\n  ' + tex + '\n\\]');
+          } else {
+            const env = block.unnumbered ? 'equation*' : 'equation';
+            const tag = block.unnumbered && !/\\tag\*?\s*\{/.test(tex) ? '\\tag*{}' : '';
+            const label = block.label ? tag + '\\label{' + block.label + '}\n  ' : '';
+            parts.push(`\\begin{${env}}\n  ${label}${tex}\n\\end{${env}}`);
+          }
         }
         break;
       }
 
       case 'directive': {
-        const inner = renderBlocksToLatex(block.blocks, parsed, state);
+        const content = renderBlocksToLatex(block.blocks, state);
+        const inner = block.label && block.number === undefined
+          ? `\\hypertarget{${block.label}}{}${content}`
+          : content;
         if (
           block.kind === 'epistemic' ||
           block.kind === 'callout' ||
@@ -227,28 +305,22 @@ function renderBlocksToLatex(
           parts.push(`\\begin{quote}\n\\textbf{${escapeLatex(heading)}.} ${inner}\n\\end{quote}`);
         } else if (block.kind === 'abstract') {
           parts.push(`\\begin{abstract}\n${inner}\n\\end{abstract}`);
-        } else if (block.kind === 'algorithm') {
-          const title = block.title ? escapeLatex(block.title) : `Algorithm ${block.number ?? ''}`;
-          const label = block.label ? `\n  \\label{${block.label}}` : '';
-          parts.push(
-            `\\begin{figure}[t]\n  \\centering\n  \\fbox{\\begin{minipage}{0.94\\linewidth}\n  \\textbf{${title}}\\\\[4pt]\n  ${inner}\n  \\end{minipage}}\n  \\caption{${title}}${label}\n\\end{figure}`,
-          );
         } else {
-          const optTitle = block.title ? `[${escapeLatex(block.title)}]` : '';
-          const label = block.label ? `\\label{${block.label}}\n` : '';
+          const optTitle = block.title ? `[${escapeOptionalArgument(block.title)}]` : '';
+          const label = block.label && block.number !== undefined ? `\\label{${block.label}}\n` : '';
           parts.push(`\\begin{${block.kind}}${optTitle}\n${label}${inner}\n\\end{${block.kind}}`);
         }
         break;
       }
 
       case 'figure': {
-        const captionTex = renderInlinesToLatex(block.caption, parsed);
+        const captionTex = renderInlinesToLatex(block.caption, state);
         const label = block.label ? `\n  \\label{${block.label}}` : '';
         const width = widthToLatex(block.width, state.columns);
         parts.push(
           `\\begin{figure}[t]
   \\centering
-  \\includegraphics[width=${width}]{${block.src}}
+  ${renderGraphic(block.src, state, width)}
   \\caption{${captionTex}}${label}
 \\end{figure}`,
         );
@@ -260,14 +332,14 @@ function renderBlocksToLatex(
           .map((a) => (a === 'center' ? 'c' : a === 'right' ? 'r' : 'l'))
           .join('');
         const headerRow = block.headers
-          .map((cell) => `\\textbf{${renderInlinesToLatex(cell, parsed)}}`)
+          .map((cell) => `\\textbf{${renderInlinesToLatex(cell, state)}}`)
           .join(' & ');
         const bodyRows = block.rows
-          .map((row) => row.map((cell) => renderInlinesToLatex(cell, parsed)).join(' & ') + ' \\\\')
+          .map((row) => row.map((cell) => renderInlinesToLatex(cell, state)).join(' & ') + ' \\\\')
           .join('\n    ');
         const cap = block.caption
-          ? `  \\caption{${renderInlinesToLatex(block.caption, parsed)}}\n`
-          : '';
+          ? `  \\caption{${renderInlinesToLatex(block.caption, state)}}\n`
+          : '  \\refstepcounter{table}\n';
         const label = block.label ? `  \\label{${block.label}}\n` : '';
         parts.push(
           `\\begin{table}[t]
@@ -285,23 +357,33 @@ ${cap}${label}  \\begin{tabular}{${colSpec}}
       }
 
       case 'codeBlock': {
-        const lang = block.language ? `[language=${block.language}]` : '';
-        parts.push(`\\begin{lstlisting}${lang}\n${block.code}\n\\end{lstlisting}`);
+        const language = LISTINGS_LANGUAGES.get(block.language.toLowerCase());
+        const options = language ? `[language=${language}]` : '';
+        // listings terminates on its own environment name, even when it occurs in literal code.
+        const protect = /\\end\s*\{\s*lstlisting\s*\}/.test(block.code);
+        const env = protect ? state.protectedListing : 'lstlisting';
+        state.needsProtectedListing ||= protect;
+        parts.push(`\\begin{${env}}${options}\n${block.code}\n\\end{${env}}`);
         break;
       }
 
       case 'blockquote': {
-        const inner = renderBlocksToLatex(block.blocks, parsed, state);
+        const inner = renderBlocksToLatex(block.blocks, state);
         parts.push(`\\begin{quote}\n${inner}\n\\end{quote}`);
         break;
       }
 
       case 'list': {
         const env = block.ordered ? 'enumerate' : 'itemize';
-        const items = block.items
-          .map((it) => `  \\item ${renderInlinesToLatex(it.children, parsed)}`)
-          .join('\n');
-        parts.push(`\\begin{${env}}\n${items}\n\\end{${env}}`);
+        const options = block.ordered && block.start !== undefined && block.start !== 1
+          ? `[start=${block.start}]` : '';
+        state.needsListStart ||= Boolean(options);
+        const items = block.items.map((item) => {
+          const text = renderInlinesToLatex(item.children, state);
+          const nested = item.subBlocks?.length ? '\n' + renderBlocksToLatex(item.subBlocks, state) : '';
+          return `  \\item ${text}${nested}`;
+        }).join('\n');
+        parts.push(`\\begin{${env}}${options}\n${items}\n\\end{${env}}`);
         break;
       }
 
@@ -323,54 +405,53 @@ export function exportToLatex(
   },
 ): LatexExportResult {
   const parsed = parseAcademicMarkdown(doc.body);
-  const warnings: string[] = [];
-  const bibEntries = parseBibtex(doc.bibtex);
-  const hasBib = bibEntries.length > 0 && parsed.citedKeys.length > 0;
-
-  const bibKeySet = new Set(bibEntries.map((b) => b.key));
-  for (const key of parsed.citedKeys) {
+  const abstractContext = {
+    citedKeys: [] as string[],
+    citationOrder: new Map<string, number>(),
+    footnotesRaw: new Map<string, string>(),
+    footnotes: parsed.footnotes,
+    footnoteOrder: [] as string[],
+    hasMath: false,
+  };
+  const abstractNodes = parseInlines(doc.metadata.abstract, abstractContext);
+  const citedKeys = new Set([...abstractContext.citedKeys, ...parsed.citedKeys]);
+  const bibKeySet = new Set(parseBibtex(doc.bibtex).map((entry) => entry.key));
+  const hasBib = bibKeySet.size > 0 && citedKeys.size > 0;
+  const warnings = new Set<string>();
+  for (const key of citedKeys) {
     if (!bibKeySet.has(key)) {
-      warnings.push(`Citation key "${key}" is referenced in text but missing from references.bib.`);
+      warnings.add(`Citation key "${key}" is referenced in text but missing from references.bib.`);
     }
   }
 
   const allTextForMacroScan = `${doc.metadata.abstract}\n${doc.body}`;
   const usedMacroDefs = detectUsedMathMacros(allTextForMacroScan);
   const theoremPreamble = buildTheoremPreamble(parsed.usedDirectives);
-  const hasStrike = doc.body.includes('~~');
+  const listingNames = new Set(Array.from(doc.body.matchAll(/reviseListing\d*/g), ([name]) => name));
+  let protectedListing = 'reviseListing';
+  for (let i = 2; listingNames.has(protectedListing); i++) protectedListing = 'reviseListing' + i;
+  const state: RenderState = {
+    parsed,
+    warnings,
+    footnotesInProgress: new Set(),
+    columns: options.columns,
+    emittedAppendix: false,
+    protectedListing,
+    needsProtectedListing: false,
+    needsSpecialGraphicPath: false,
+    needsListStart: false,
+  };
+  const titleBlock = parsed.blocks.find((block) => block.type === 'heading' && block.isTitle);
+  const titleTex = titleBlock?.type === 'heading'
+    ? renderInlinesToLatex(titleBlock.children, state)
+    : escapeLatex(doc.metadata.title);
+  const authorsTex = doc.metadata.authors.length ? `\n  ${formatAuthors(doc.metadata.authors)}\n` : '';
+  const abstractTex = renderInlinesToLatex(abstractNodes, state);
+  const bodyTex = renderBlocksToLatex(parsed.blocks, state);
+  const titleAnchor = titleBlock?.type === 'heading'
+    ? `\\hypertarget{${titleBlock.label}}{}`
+    : '';
 
-  const abstractNodes = doc.metadata.abstract
-    ? parseInlines(doc.metadata.abstract, {
-        titleModeH1: false,
-        secCounters: [0, 0, 0],
-        appendixMode: false,
-        appendixCounter: 0,
-        eqCounter: 0,
-        figCounter: 0,
-        tabCounter: 0,
-        directiveCounters: new Map(),
-        labels: parsed.labels,
-        footnotesRaw: new Map(),
-        footnotes: parsed.footnotes,
-        footnoteOrder: [],
-        citedKeys: [],
-        citationOrder: parsed.citationOrder,
-        outline: [],
-        usedDirectives: new Set(),
-        hasMath: false,
-        hasTables: false,
-        hasFigures: false,
-        hasCodeBlocks: false,
-        hasAppendix: false,
-      } as never)
-    : [];
-  const abstractTex = abstractNodes.length > 0 ? renderInlinesToLatex(abstractNodes, parsed) : '';
-
-  const bodyState = { emittedAppendix: false, columns: options.columns };
-  const bodyTex = renderBlocksToLatex(parsed.blocks, parsed, bodyState);
-
-  const effectiveTitle = parsed.documentTitle || doc.metadata.title;
-  const titleTex = escapeLatex(effectiveTitle);
   const docClassOpts =
     options.columns === 2
       ? `[${options.fontSizePt}pt,twocolumn]`
@@ -402,9 +483,26 @@ export function exportToLatex(
       ? [
           '\\usepackage{listings}',
           '\\lstset{basicstyle=\\ttfamily\\small,breaklines=true,frame=single,rulecolor=\\color{black!15}}',
+          ...(state.needsProtectedListing
+            ? [`\\lstnewenvironment{${protectedListing}}[1][]{\\lstset{#1}}{}`]
+            : []),
         ]
       : []),
-    ...(hasStrike ? ['\\usepackage[normalem]{ulem}'] : []),
+    ...(state.needsListStart ? ['\\usepackage{enumitem}'] : []),
+    ...(allTextForMacroScan.includes('~~') ? ['\\usepackage[normalem]{ulem}'] : []),
+    // pdfTeX's image primitive accepts filename characters that graphicx filters out.
+    ...(state.needsSpecialGraphicPath ? [
+      '\\makeatletter',
+      '\\newcommand{\\RevisePathChar}[1]{\\expandafter\\@gobble\\string#1}',
+      '\\newcommand{\\ReviseIncludeGraphics}[2]{%',
+      '  \\ifdefined\\pdfximage',
+      '    \\if\\relax\\detokenize{#1}\\relax\\pdfximage{#2}\\else\\pdfximage width #1 {#2}\\fi',
+      '    \\pdfrefximage\\pdflastximage',
+      '  \\else',
+      '    \\if\\relax\\detokenize{#1}\\relax\\includegraphics{#2}\\else\\includegraphics[width=#1]{#2}\\fi',
+      '  \\fi}',
+      '\\makeatother',
+    ] : []),
   ].join('\n');
 
   const customMacroBlock =
@@ -412,23 +510,40 @@ export function exportToLatex(
       ? `\n% Convenience math macros\n${usedMacroDefs.join('\n')}\n`
       : '';
 
+  const byPrimary = new Map<string, string[]>();
+  for (const target of parsed.labels.values()) {
+    if (!target.aliasOf) continue;
+    if (!byPrimary.has(target.aliasOf)) byPrimary.set(target.aliasOf, []);
+    byPrimary.get(target.aliasOf)!.push(target.label);
+  }
+  const equationAliases = byPrimary.size ? [
+    '\\makeatletter',
+    '\\newcommand{\\ReviseLabelAliases}[2]{\\expandafter\\def\\csname reviseAliases:#1\\endcsname{#2}}',
+    '\\newcommand{\\ReviseLabelWithAliases}[1]{\\ReviseAlias{#1}\\csname reviseAliases:#1\\endcsname}',
+    // amsmath calls its saved label command once the equation's counter and anchor are set.
+    '\\AddToHook{begindocument/end}{\\let\\ReviseAlias\\ltx@label\\let\\ltx@label\\ReviseLabelWithAliases}',
+    '\\makeatother',
+    ...Array.from(byPrimary, ([primary, aliases]) =>
+      `\\ReviseLabelAliases{${primary}}{${aliases.map((label) => `\\ReviseAlias{${label}}`).join('')}}`,
+    ),
+    '',
+  ].join('\n') : '';
   const theoremBlock = theoremPreamble ? `\n% Theorem environments\n${theoremPreamble}\n` : '';
-  const bibBlock = hasBib ? `\n\\bibliographystyle{plainnat}\n\\bibliography{references}\n` : '';
+  const bibStyle = options.bibliographyStyle === 'numeric' ? 'unsrtnat' : 'plainnat';
+  const bibBlock = hasBib ? `\n\\bibliographystyle{${bibStyle}}\n\\bibliography{references}\n` : '';
 
   const tex = `% Exported from Revise
 \\documentclass${docClassOpts}{article}
 
 ${packages}
-${customMacroBlock}${theoremBlock}
+${customMacroBlock}${theoremBlock}${equationAliases}
 \\title{\\rule{\\linewidth}{2pt}\\\\[0.55em]\\textbf{${titleTex}}\\\\[0.35em]\\rule{\\linewidth}{0.6pt}}
-\\author{
-  ${formatAuthors(doc.metadata.authors)}
-}
+\\author{${authorsTex}}
 \\date{${escapeLatex(doc.metadata.date)}}
 
 \\begin{document}
 
-\\maketitle
+\\maketitle${titleAnchor}
 ${abstractTex ? `\n\\begin{abstract}\n${abstractTex}\n\\end{abstract}\n` : ''}
 ${bodyTex}
 ${bibBlock}
@@ -440,7 +555,7 @@ ${bibBlock}
     tex,
     bib: doc.bibtex.trim(),
     filename: `${slug}.tex`,
-    warnings,
+    warnings: [...warnings],
   };
 }
 
