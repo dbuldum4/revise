@@ -1,39 +1,49 @@
 import type { BibEntry } from '../../types/document';
 
-const LATEX_ACCENTS: Array<[RegExp, string]> = [
-  [/\\["']\{?([a-zA-Z])\}?/g, '$1'],
-  [/\\`\{?([a-zA-Z])\}?/g, '$1'],
-  [/\\\^\{?([a-zA-Z])\}?/g, '$1'],
-  [/\\~\{?([a-zA-Z])\}?/g, '$1'],
-  [/\\c\{([cCsS])\}/g, '$1'],
-  [/\\&/g, '&'],
-  [/--/g, '–'],
-  [/~/g, ' '],
-];
+const LATEX_ACCENTS: Record<string, string> = {
+  "'": '\u0301', '"': '\u0308', '`': '\u0300', '^': '\u0302', '~': '\u0303',
+  '=': '\u0304', '.': '\u0307', c: '\u0327', v: '\u030c', u: '\u0306',
+  H: '\u030b', r: '\u030a', k: '\u0328', b: '\u0331', d: '\u0323',
+};
 
 function cleanLatexText(input: string): string {
-  let out = input.trim();
-  for (const [pattern, replacement] of LATEX_ACCENTS) {
-    out = out.replace(pattern, replacement);
-  }
-  // Remove protecting braces like {DNA} or {T}ransformer
-  out = out.replace(/[{}]/g, '').replace(/\s+/g, ' ').trim();
-  return out;
+  return input
+    .replace(/\\(["'`^~=.])\s*\{?(\\[ij]|[a-zA-Z])\}?|\\([cvurHkbd])(?:\{(\\[ij]|[a-zA-Z])\}|\s+(\\[ij]|[a-zA-Z]))/g,
+      (_match, symbol, symbolLetter, command, bracedLetter, spacedLetter) => {
+        const letter = symbolLetter ?? bracedLetter ?? spacedLetter;
+        return letter.replace(/^\\/, '') + LATEX_ACCENTS[symbol ?? command];
+      })
+    .replace(/[{}]/g, '')
+    .replace(/\\&/g, '&')
+    .replace(/--/g, '–')
+    .replace(/[~\s]+/g, ' ')
+    .trim()
+    .normalize('NFC');
 }
 
 function parseAuthorList(rawAuthor: string): string[] {
-  if (!rawAuthor.trim()) return [];
-  return rawAuthor
-    .split(/\s+and\s+/i)
-    .map((part) => {
-      const cleaned = cleanLatexText(part);
-      if (cleaned.includes(',')) {
-        const [last, ...rest] = cleaned.split(',').map((s) => s.trim());
-        return `${rest.join(' ')} ${last}`.trim();
-      }
-      return cleaned;
-    })
-    .filter(Boolean);
+  const authors: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (const token of rawAuthor.matchAll(/\\[{}]|[{}]|\s+and\s+/gi)) {
+    if (token[0] === '{') depth++;
+    else if (token[0] === '}') depth--;
+    else if (depth === 0 && /^\s/.test(token[0])) {
+      authors.push(rawAuthor.slice(start, token.index));
+      start = token.index + token[0].length;
+    }
+  }
+  authors.push(rawAuthor.slice(start));
+
+  return authors.map((part, index) => {
+    if (index === authors.length - 1 && /^others$/i.test(part.trim())) return 'et al.';
+    const cleaned = cleanLatexText(part);
+    if (!part.trimStart().startsWith('{') && cleaned.includes(',')) {
+      const [last, ...rest] = cleaned.split(',').map((s) => s.trim());
+      return (rest.join(' ') + ' ' + last).trim();
+    }
+    return cleaned;
+  }).filter(Boolean);
 }
 
 export function getAuthorLastName(fullName: string): string {
@@ -49,49 +59,25 @@ export function getAuthorLastName(fullName: string): string {
 export function parseBibtex(source: string): BibEntry[] {
   const entries: BibEntry[] = [];
   const text = source || '';
-  let i = 0;
+  const strings = new Map<string, string>();
+  const entryStart = /%[^\n]*|@([a-z]+)\s*([({])/gi;
 
-  while (i < text.length) {
-    const atIdx = text.indexOf('@', i);
-    if (atIdx === -1) break;
+  for (let match = entryStart.exec(text); match; match = entryStart.exec(text)) {
+    if (!match[1]) continue; // Comment outside an entry.
+    const type = match[1].toLowerCase();
+    const close = match[2] === '{' ? '}' : ')';
+    const start = entryStart.lastIndex;
+    const end = findBibValueEnd(text, start, close, type !== 'comment');
+    if (end === -1) break;
+    const raw = text.slice(match.index, end + 1);
+    const inner = text.slice(start, end);
+    entryStart.lastIndex = end + 1;
 
-    // Parse entry type
-    let j = atIdx + 1;
-    while (j < text.length && /[a-zA-Z]/.test(text[j])) j++;
-    const type = text.slice(atIdx + 1, j).toLowerCase();
-
-    while (j < text.length && /\s/.test(text[j])) j++;
-    const openChar = text[j];
-    if (openChar !== '{' && openChar !== '(') {
-      i = j + 1;
-      continue;
-    }
-    const closeChar = openChar === '{' ? '}' : ')';
-
-    // Find matching closing brace/paren
-    let depth = 0;
-    let end = j;
-    let inQuotes = false;
-    while (end < text.length) {
-      const ch = text[end];
-      if (ch === '"' && text[end - 1] !== '\\') {
-        inQuotes = !inQuotes;
-      } else if (!inQuotes) {
-        if (ch === openChar) depth++;
-        else if (ch === closeChar) {
-          depth--;
-          if (depth === 0) break;
-        }
+    if (type === 'comment' || type === 'preamble') continue;
+    if (type === 'string') {
+      for (const [name, value] of Object.entries(parseBibFields(inner, strings))) {
+        strings.set(name, value);
       }
-      end++;
-    }
-
-    if (depth !== 0) break;
-    const raw = text.slice(atIdx, end + 1);
-    const inner = text.slice(j + 1, end);
-    i = end + 1;
-
-    if (type === 'comment' || type === 'preamble' || type === 'string') {
       continue;
     }
 
@@ -99,8 +85,7 @@ export function parseBibtex(source: string): BibEntry[] {
     if (commaIdx === -1) continue;
 
     const key = inner.slice(0, commaIdx).trim();
-    const fieldsStr = inner.slice(commaIdx + 1);
-    const fields = parseBibFields(fieldsStr);
+    const fields = parseBibFields(inner.slice(commaIdx + 1), strings);
 
     const authors = parseAuthorList(fields.author || fields.editor || '');
     const year = cleanLatexText(fields.year || fields.date?.slice(0, 4) || 'n.d.');
@@ -129,66 +114,67 @@ export function parseBibtex(source: string): BibEntry[] {
   return entries;
 }
 
-function parseBibFields(str: string): Record<string, string> {
+function findBibValueEnd(text: string, start: number, delimiter: string, allowQuotedValues: boolean): number {
+  let depth = 0;
+  let quoted = false;
+  for (let i = start; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '\\') {
+      i++;
+    } else if (depth === 0 && !quoted && ch === delimiter) {
+      return i;
+    } else if (ch === '{') {
+      depth++;
+    } else if (ch === '}') {
+      depth--;
+    } else if (ch === '"' && depth === 0 && allowQuotedValues) {
+      quoted = !quoted;
+    }
+  }
+  return -1;
+}
+
+function parseBibFields(source: string, strings: Map<string, string>): Record<string, string> {
   const fields: Record<string, string> = {};
+  const whitespace = /\s*/y;
+  const field = /[\s,]*([a-zA-Z0-9_-]+)\s*=\s*/y;
+  const bareValue = /[^\s,#]+/y;
   let i = 0;
 
-  while (i < str.length) {
-    // Skip whitespace & commas
-    while (i < str.length && /[\s,]/.test(str[i])) i++;
-    if (i >= str.length) break;
-
-    // Read field name
-    const nameStart = i;
-    while (i < str.length && /[a-zA-Z0-9_-]/.test(str[i])) i++;
-    const name = str.slice(nameStart, i).toLowerCase();
+  while (i < source.length) {
+    field.lastIndex = i;
+    const name = field.exec(source)?.[1].toLowerCase();
     if (!name) {
-      i++;
+      const next = source.indexOf(',', i);
+      if (next === -1) break;
+      i = next + 1;
       continue;
     }
 
-    while (i < str.length && /\s/.test(str[i])) i++;
-    if (str[i] !== '=') {
-      // Skip to next comma
-      while (i < str.length && str[i] !== ',') i++;
-      continue;
-    }
-    i++; // skip '='
-
-    while (i < str.length && /\s/.test(str[i])) i++;
-    if (i >= str.length) break;
-
+    i = field.lastIndex;
     let value = '';
-    if (str[i] === '{') {
-      let depth = 0;
-      const valStart = i + 1;
-      while (i < str.length) {
-        if (str[i] === '{' && str[i - 1] !== '\\') depth++;
-        else if (str[i] === '}' && str[i - 1] !== '\\') {
-          depth--;
-          if (depth === 0) {
-            value = str.slice(valStart, i);
-            i++;
-            break;
-          }
-        }
-        i++;
+    while (i < source.length) {
+      const open = source[i];
+      if (open === '{' || open === '"') {
+        // In a braced value, even an unpaired quote is literal.
+        const end = findBibValueEnd(source, i + 1, open === '{' ? '}' : '"', false);
+        if (end === -1) return fields;
+        value += source.slice(i + 1, end);
+        i = end + 1;
+      } else {
+        bareValue.lastIndex = i;
+        const literal = bareValue.exec(source)?.[0];
+        if (literal === undefined) break;
+        value += strings.get(literal.toLowerCase()) ?? literal;
+        i = bareValue.lastIndex;
       }
-    } else if (str[i] === '"') {
-      i++;
-      const valStart = i;
-      while (i < str.length) {
-        if (str[i] === '"' && str[i - 1] !== '\\') {
-          value = str.slice(valStart, i);
-          i++;
-          break;
-        }
-        i++;
-      }
-    } else {
-      const valStart = i;
-      while (i < str.length && str[i] !== ',' && str[i] !== '\n') i++;
-      value = str.slice(valStart, i).trim();
+      whitespace.lastIndex = i;
+      whitespace.exec(source);
+      i = whitespace.lastIndex;
+      if (source[i] !== '#') break;
+      whitespace.lastIndex = i + 1;
+      whitespace.exec(source);
+      i = whitespace.lastIndex;
     }
 
     fields[name] = value.trim();
@@ -214,12 +200,13 @@ export function formatInlineCitation(
     return `[${nums.join(', ')}${suffix}]`;
   }
 
-  const formatted = keys.map((k) => {
+  const formatted = keys.map((k, index) => {
     const entry = bibMap.get(k);
     if (!entry) return `?${k}`;
     const shortAuthor = formatShortAuthors(entry.authors);
     if (command === 'citet') {
-      return `${shortAuthor} (${entry.year}${locator ? `, ${locator}` : ''})`;
+      const suffix = locator && index === keys.length - 1 ? `, ${locator}` : '';
+      return `${shortAuthor} (${entry.year}${suffix})`;
     }
     return `${shortAuthor}, ${entry.year}`;
   });
@@ -235,7 +222,7 @@ export function formatInlineCitation(
 export function formatShortAuthors(authors: string[]): string {
   if (authors.length === 0) return 'Anonymous';
   if (authors.length === 1) return getAuthorLastName(authors[0]);
-  if (authors.length === 2) {
+  if (authors.length === 2 && authors[1] !== 'et al.') {
     return `${getAuthorLastName(authors[0])} & ${getAuthorLastName(authors[1])}`;
   }
   return `${getAuthorLastName(authors[0])} et al.`;
@@ -243,7 +230,7 @@ export function formatShortAuthors(authors: string[]): string {
 
 export function formatReferenceEntry(entry: BibEntry): string {
   const authorText =
-    entry.authors.length > 0 ? entry.authors.join(', ') : 'Anonymous';
+    entry.authors.length > 0 ? entry.authors.join(', ').replace(/, et al\.$/, ' et al.') : 'Anonymous';
   const parts = [`${authorText} (${entry.year}).`, `${entry.title}.`];
   if (entry.venue) {
     const venueDetails = [
