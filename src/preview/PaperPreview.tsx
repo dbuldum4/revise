@@ -104,6 +104,9 @@ export const PaperPreview: React.FC<PaperPreviewProps> = ({
 
   const bibStyle = doc.metadata.bibliographyStyle || 'authoryear';
   const effectiveTitle = parsed.documentTitle || doc.metadata.title;
+  const visibleAuthors = doc.metadata.authors.filter(
+    (author) => author.name.trim() || author.affiliation.trim() || author.email?.trim(),
+  );
 
   useEffect(() => {
     const preparePrint = () => {
@@ -187,21 +190,25 @@ export const PaperPreview: React.FC<PaperPreviewProps> = ({
             <h1 className="sheet-title">{effectiveTitle}</h1>
             <div className="title-rule-thin" />
 
-            <div className="sheet-authors">
-              {doc.metadata.authors.map((author, idx) => (
-                <div key={`${author.name}-${idx}`} className="sheet-author-card">
-                  <div className="sheet-author-name">
-                    {author.name}
-                    {author.equalContribution && <sup>*</sup>}
-                    {author.corresponding && <sup>†</sup>}
+            {visibleAuthors.length > 0 && (
+              <div className="sheet-authors">
+                {visibleAuthors.map((author, idx) => (
+                  <div key={`${author.name}-${idx}`} className="sheet-author-card">
+                    {(author.name.trim() || author.equalContribution || author.corresponding) && (
+                      <div className="sheet-author-name">
+                        {author.name}
+                        {author.equalContribution && <sup>*</sup>}
+                        {author.corresponding && <sup>†</sup>}
+                      </div>
+                    )}
+                    {author.affiliation && (
+                      <div className="sheet-author-aff">{author.affiliation}</div>
+                    )}
+                    {author.email && <div className="sheet-author-email">{author.email}</div>}
                   </div>
-                  {author.affiliation && (
-                    <div className="sheet-author-aff">{author.affiliation}</div>
-                  )}
-                  {author.email && <div className="sheet-author-email">{author.email}</div>}
-                </div>
-              ))}
-            </div>
+                ))}
+              </div>
+            )}
 
             {doc.metadata.date && <div className="sheet-date">{doc.metadata.date}</div>}
           </header>

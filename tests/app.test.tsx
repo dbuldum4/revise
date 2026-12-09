@@ -9,8 +9,7 @@ import { App } from '../src/App';
 import { CommandPalette } from '../src/components/CommandPalette';
 import { ExportModal } from '../src/components/ExportModal';
 import { parseAcademicMarkdown, parseBibtex, type InlineNode } from '../src/core/parser';
-import { createStarterDocuments } from '../src/core/samples/starterPapers';
-import { DEFAULT_PREFERENCES, idbStore, storageManager } from '../src/core/storage';
+import { createBlankDocument, DEFAULT_PREFERENCES, idbStore, storageManager } from '../src/core/storage';
 import * as download from '../src/core/utils/download';
 import * as previewModule from '../src/preview/PaperPreview';
 import { PaperPreview } from '../src/preview/PaperPreview';
@@ -18,14 +17,12 @@ import { PreviewRenderer } from '../src/preview/PreviewRenderer';
 import type { DocumentSnapshot, LocalAsset, PaperDocument } from '../src/types/document';
 
 function paper(id: string, title: string, text = 'Draft text.'): PaperDocument {
-  const [starter] = createStarterDocuments();
+  const blank = createBlankDocument({ id, slug: id });
   return {
-    ...starter,
-    id,
-    slug: id,
+    ...blank,
     body: `# ${title}\n\n${text}\n`,
     bibtex: '@article{body, title={Body Study}, author={Doe, Jane}, year={2024}}',
-    metadata: { ...starter.metadata, title, abstract: '', bibliographyStyle: 'numeric' },
+    metadata: { ...blank.metadata, title, abstract: '', bibliographyStyle: 'numeric' },
   };
 }
 
@@ -95,21 +92,24 @@ afterEach(() => {
 });
 
 describe('Revise App end-to-end UI integration', () => {
-  it('boots into minimal one-pane editor, toggles Preview, opens Export and Storage modals', async () => {
+  it('boots into minimal one-pane blank editor with no pre-filled authors, toggles Preview, opens Export and Storage modals', async () => {
     render(<App />);
 
-    // Wait for boot into minimal editor with floating Preview & Export buttons
+    // Wait for boot into minimal blank editor with floating Preview & Export buttons
     await waitFor(() => {
       expect(screen.getByRole('button', { name: /Preview/i })).toBeTruthy();
     });
+    expect(editor().state.doc.toString()).toBe('');
 
-    // Switch to typeset Preview mode
+    // Switch to typeset Preview mode and verify no pre-filled authors, abstract, or references
     fireEvent.click(screen.getByRole('button', { name: /Preview/i }));
 
     await waitFor(() => {
-      expect(screen.getByText('Abstract')).toBeTruthy();
-      expect(screen.getByText('References')).toBeTruthy();
+      expect(screen.getByRole('heading', { name: 'Untitled' })).toBeTruthy();
     });
+    expect(document.querySelector('.sheet-authors')).toBeNull();
+    expect(screen.queryByText('Abstract')).toBeNull();
+    expect(screen.queryByText('References')).toBeNull();
 
     // Return to Write mode
     fireEvent.click(screen.getByRole('button', { name: /Write/i }));
@@ -117,11 +117,24 @@ describe('Revise App end-to-end UI integration', () => {
       expect(screen.getByRole('button', { name: /More Options/i })).toBeTruthy();
     });
 
-    // Open Export modal and verify self-contained LaTeX preview
+    // Open Document Details and verify Authors starts empty and supports adding/removing down to zero
+    fireEvent.click(screen.getByRole('button', { name: /More Options/i }));
+    fireEvent.click(screen.getByText(/Document Details & BibTeX/i));
+    const detailsDialog = within(await screen.findByRole('dialog', { name: 'Document Details' }));
+    expect(detailsDialog.getByText('Authors (0)')).toBeTruthy();
+    fireEvent.click(detailsDialog.getByRole('button', { name: /Add/i }));
+    expect(detailsDialog.getByText('Authors (1)')).toBeTruthy();
+    expect((detailsDialog.getByPlaceholderText('Full name') as HTMLInputElement).value).toBe('');
+    fireEvent.click(detailsDialog.getByRole('button', { name: 'Remove author' }));
+    expect(detailsDialog.getByText('Authors (0)')).toBeTruthy();
+    fireEvent.click(detailsDialog.getByRole('button', { name: 'Close' }));
+
+    // Open Export modal and verify self-contained LaTeX preview with empty \author{}
     fireEvent.click(screen.getByRole('button', { name: /Export/i }));
     await waitFor(() => {
       expect(screen.getByText(/Export LaTeX/i)).toBeTruthy();
       expect(screen.getByText(/\\usepackage\{lmodern\}/)).toBeTruthy();
+      expect(screen.getByText(/\\author\{\}/)).toBeTruthy();
     });
     fireEvent.click(screen.getByRole('button', { name: 'Close' }));
 
@@ -382,7 +395,7 @@ describe('Revise App end-to-end UI integration', () => {
     expect(screen.getAllByRole('dialog')).toEqual([screen.getByRole('dialog', { name: 'Export Document' })]);
     act(() => menuAction('new-document'));
     expect(screen.queryByRole('dialog')).toBeNull();
-    expect(editor().state.doc.toString()).toContain('# Untitled');
+    expect(editor().state.doc.toString()).toBe('');
     openPalette();
     act(() => menuAction('open-export'));
     expect(screen.getAllByRole('dialog')).toEqual([screen.getByRole('dialog', { name: 'Command Palette' })]);

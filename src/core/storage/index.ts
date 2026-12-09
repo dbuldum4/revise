@@ -1,3 +1,4 @@
+export * from './blankDocument';
 export * from './indexedDb';
 export * from './opfs';
 export * from './recoveryMirror';

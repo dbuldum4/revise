@@ -6,10 +6,65 @@ import {
   exportToLatex,
   exportToPortableMarkdown,
 } from '../src/core/latex';
-import { createStarterDocuments } from '../src/core/samples/starterPapers';
+import type { PaperDocument } from '../src/types/document';
+
+const samplePaper: PaperDocument = {
+  id: 'doc-export-fixture',
+  slug: 'adaptive-block-sparse-attention',
+  metadata: {
+    title: 'Adaptive Block-Sparse Attention for Long-Context Reasoning',
+    shortTitle: 'Adaptive Block-Sparse Attention',
+    authors: [
+      {
+        name: 'Author One',
+        affiliation: 'Department A',
+        email: 'one@example.test',
+        equalContribution: true,
+        corresponding: true,
+      },
+    ],
+    date: '2025-05-15',
+    abstract: 'Sample abstract with $O(\\epsilon)$ bound.',
+    keywords: ['Sparse Attention'],
+    bibliographyStyle: 'authoryear',
+  },
+  body: `# Adaptive Block-Sparse Attention for Long-Context Reasoning
+
+Let $Q \\in \\R^{N \\times d}$ and cite [@dao2022flashattention].
+
+$$
+y = x \\label{eq:absa}
+$$
+
+$$
+\\mathcal{L} = \\KL(p \\| q) \\label{eq:route-loss}
+$$
+
+::: definition {#def:decay "Polynomial Decay"}
+Decay definition.
+:::
+
+::: theorem {#thm:spectral "Spectral Approximation of ABSA"}
+See [@def:decay] and [@eq:absa].
+:::
+
+| Model | Score |
+| :--- | ---: |
+| Ours | 1.0 |
+Table: Benchmark summary. {#tab:benchmarks}
+`,
+  bibtex: `@article{dao2022flashattention,
+  title   = {FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness},
+  author  = {Dao, Tri and Fu, Daniel Y. and Ermon, Stefano and Rudra, Atri and R\\'e, Christopher},
+  journal = {CoRR},
+  year    = {2022}
+}`,
+  createdAt: 1_000,
+  updatedAt: 2_000,
+};
 
 describe('Standard LaTeX & Markdown exporter', () => {
-  const [paper] = createStarterDocuments();
+  const paper = samplePaper;
 
   it('escapes special LaTeX characters cleanly outside math', () => {
     expect(escapeLatex('100% of A & B_1 #tag "quoted"')).toBe(
@@ -177,9 +232,15 @@ Invalid \cite{two words}, \ref{bad%label} and inline $\label{bad%label}$. Missin
     expect(warnings).toEqual([expect.stringContaining('unsupported link scheme')]);
   });
 
-  it('exports an empty author list without an empty paragraph in the author command', () => {
+  it('exports an empty or blank author list without an empty paragraph in the author command', () => {
     const { tex } = exportToLatex({ ...paper, metadata: { ...paper.metadata, authors: [] } });
     expect(tex).toContain(String.raw`\author{}`);
+
+    const withBlank = exportToLatex({
+      ...paper,
+      metadata: { ...paper.metadata, authors: [{ name: '  ', affiliation: '', email: '' }] },
+    });
+    expect(withBlank.tex).toContain(String.raw`\author{}`);
   });
 
   it('warns and terminates on cyclic and undefined footnotes', () => {

@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import JSZip from 'jszip';
 import type { DocumentSnapshot, LocalAsset, PaperDocument, ReviseDesktopAPI } from '../src/types/document';
 import {
+  createBlankDocument,
   exportVaultZip,
   idbStore,
   opfsStore,
@@ -10,7 +11,6 @@ import {
   storageManager,
 } from '../src/core/storage';
 import { serializeFrontmatterDocument } from '../src/core/parser';
-import { createStarterDocuments } from '../src/core/samples/starterPapers';
 
 describe('Multi-layer local storage engine', () => {
   beforeEach(() => {
@@ -18,21 +18,21 @@ describe('Multi-layer local storage engine', () => {
   });
 
   it('persists and recovers documents through the synchronous WAL crash mirror', () => {
-    const [paper] = createStarterDocuments();
-    const ok = recoveryMirror.writeDocumentSync(paper);
+    const doc = createBlankDocument({ id: 'doc-wal', slug: 'wal-doc' });
+    const ok = recoveryMirror.writeDocumentSync(doc);
     expect(ok).toBe(true);
 
     const recovered = recoveryMirror.readAllDocuments();
     expect(recovered).toHaveLength(1);
-    expect(recovered[0].id).toBe(paper.id);
-    expect(recovered[0].metadata.title).toBe(paper.metadata.title);
+    expect(recovered[0].id).toBe(doc.id);
+    expect(recovered[0].metadata.title).toBe(doc.metadata.title);
 
-    recoveryMirror.deleteDocumentSync(paper.id);
+    recoveryMirror.deleteDocumentSync(doc.id);
     expect(recoveryMirror.readAllDocuments()).toHaveLength(0);
   });
 
   it('exports and restores a portable ZIP vault with human-readable .md + .bib files', async () => {
-    const docs = createStarterDocuments();
+    const docs = [createBlankDocument({ id: 'doc-zip', slug: 'zip-doc' })];
     const { bytes, filename } = await exportVaultZip({
       documents: docs,
       snapshots: [],
@@ -46,9 +46,13 @@ describe('Multi-layer local storage engine', () => {
     expect(restored.documents[0].metadata.title).toBe(docs[0].metadata.title);
   });
 
-  it('boots cleanly and initializes starter document when local vault is empty', async () => {
+  it('boots cleanly with a blank document and no pre-filled authors or body when local vault is empty', async () => {
     const boot = await storageManager.boot();
-    expect(boot.documents.length).toBeGreaterThanOrEqual(1);
+    expect(boot.documents).toHaveLength(1);
+    expect(boot.documents[0].body).toBe('');
+    expect(boot.documents[0].bibtex).toBe('');
+    expect(boot.documents[0].metadata.authors).toEqual([]);
+    expect(boot.documents[0].metadata.abstract).toBe('');
     expect(boot.health.recoveryMirror.available).toBe(true);
     expect(boot.health.recoveryMirror.status).toBe('ok');
   });
@@ -56,8 +60,15 @@ describe('Multi-layer local storage engine', () => {
 
 const time = 1_000;
 function paper(slug = 'paper', id = 'paper', updatedAt = time): PaperDocument {
-  const [starter] = createStarterDocuments();
-  return { ...starter, id, slug, body: 'Local body\n', bibtex: '', createdAt: time, updatedAt };
+  const blank = createBlankDocument({ id, slug });
+  return {
+    ...blank,
+    metadata: { ...blank.metadata, title: 'Test Paper' },
+    body: 'Local body\n',
+    bibtex: '',
+    createdAt: time,
+    updatedAt,
+  };
 }
 
 function useIdb(initial: PaperDocument[] = []) {

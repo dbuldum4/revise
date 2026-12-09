@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createStarterDocuments } from '../src/core/samples/starterPapers';
+import { createBlankDocument } from '../src/core/storage';
 
 const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
@@ -58,7 +58,7 @@ describe('IndexedDB transaction lifecycle', () => {
   });
 
   it('stages archive documents, snapshots, asset replacement, and tombstone changes in one transaction', async () => {
-    const [doc] = createStarterDocuments();
+    const doc = createBlankDocument({ id: 'doc-revise-main', slug: 'untitled' });
     const openRequest: Partial<IDBOpenDBRequest> = {};
     const assetRequest: Partial<IDBRequest> = {};
     const metaRequest: Partial<IDBRequest> = {};

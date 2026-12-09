@@ -77,14 +77,16 @@ function detectUsedMathMacros(source: string): string[] {
 
 function formatAuthors(authors: Author[]): string {
   return authors
+    .filter((a) => a.name.trim() || a.affiliation.trim() || a.email?.trim())
     .map((a) => {
       const marks: string[] = [];
       if (a.equalContribution) marks.push('*');
       if (a.corresponding) marks.push('\\dagger');
       const sup = marks.length > 0 ? `$^{${marks.join(',')}}$` : '';
-      const lines = [`\\textbf{${escapeLatex(a.name)}}${sup}`];
-      if (a.affiliation) lines.push(escapeLatex(a.affiliation));
-      if (a.email) lines.push(`\\texttt{${escapeLatex(a.email)}}`);
+      const lines: string[] = [];
+      if (a.name.trim() || sup) lines.push(`\\textbf{${escapeLatex(a.name)}}${sup}`);
+      if (a.affiliation.trim()) lines.push(escapeLatex(a.affiliation));
+      if (a.email?.trim()) lines.push(`\\texttt{${escapeLatex(a.email)}}`);
       return lines.join(' \\\\\n  ');
     })
     .join('\n  \\and\n  ');
@@ -445,7 +447,8 @@ export function exportToLatex(
   const titleTex = titleBlock?.type === 'heading'
     ? renderInlinesToLatex(titleBlock.children, state)
     : escapeLatex(doc.metadata.title);
-  const authorsTex = doc.metadata.authors.length ? `\n  ${formatAuthors(doc.metadata.authors)}\n` : '';
+  const formattedAuthors = formatAuthors(doc.metadata.authors);
+  const authorsTex = formattedAuthors ? `\n  ${formattedAuthors}\n` : '';
   const abstractTex = renderInlinesToLatex(abstractNodes, state);
   const bodyTex = renderBlocksToLatex(parsed.blocks, state);
   const titleAnchor = titleBlock?.type === 'heading'

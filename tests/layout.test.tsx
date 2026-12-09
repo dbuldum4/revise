@@ -9,13 +9,12 @@ import { App } from '../src/App';
 import { PreviewRenderer } from '../src/preview/PreviewRenderer';
 import { parseAcademicMarkdown } from '../src/core/parser';
 import { exportToLatex } from '../src/core/latex';
-import { createStarterDocuments } from '../src/core/samples/starterPapers';
 import {
   resolveFigureWidthCss,
   resolveFigureWidthLatex,
 } from '../src/core/utils/figureWidth';
 import { createLivePreviewExtension } from '../src/editor/livePreviewPlugin';
-import { DEFAULT_PREFERENCES, recoveryMirror, storageManager } from '../src/core/storage';
+import { createBlankDocument, DEFAULT_PREFERENCES, recoveryMirror, storageManager } from '../src/core/storage';
 import { idbStore } from '../src/core/storage/indexedDb';
 import type { LocalAsset } from '../src/types/document';
 
@@ -61,9 +60,8 @@ describe('Figure width parsing, clamping, and export parity', () => {
   });
 
   it('normalizes \\textwidth figures to \\linewidth in two-column LaTeX export', () => {
-    const [starter] = createStarterDocuments();
     const doc = {
-      ...starter,
+      ...createBlankDocument(),
       body: '# Paper\n\n![Caption](figures/plot.png){#fig:p width=0.9\\textwidth}\n',
     };
     const oneCol = exportToLatex(doc, { columns: 1, fontSizePt: 11, bibliographyStyle: 'authoryear' });
@@ -357,6 +355,15 @@ describe('Two-column persistence, reload recovery, Export PDF sync, and styleshe
   });
 
   it('persists 2-Col across full unmount/remount reload and syncs Export modal print', async () => {
+    const doc = {
+      ...createBlankDocument({ id: 'doc-layout-test', slug: 'layout-test' }),
+      metadata: {
+        ...createBlankDocument().metadata,
+        title: 'Layout Test',
+      },
+      body: '# Layout Test\n\nBody with a footnote.[^note]\n\n[^note]: Footnote text.\n',
+    };
+    recoveryMirror.writeDocumentSync(doc);
     const first = render(<App />);
 
     await waitFor(() => {
