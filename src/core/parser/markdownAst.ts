@@ -87,12 +87,16 @@ export type BlockNode =
   | {
       type: 'paragraph';
       children: InlineNode[];
+      label?: string;
       line: number;
     }
   | {
       type: 'mathBlock';
       tex: string;
       label?: string;
+      /** All anchors on this display, including aliases and labels on later rows. */
+      labels?: string[];
+      rowCount?: number;
       number?: number;
       unnumbered: boolean;
       line: number;
@@ -156,9 +160,19 @@ export interface LabelTarget {
   label: string;
   kind: 'section' | 'equation' | 'theorem' | 'figure' | 'table';
   prefix: string;
+  /** Empty for a named target without a displayed number. */
   number: string;
   title?: string;
   line: number;
+  /** Another label for the same equation row. */
+  aliasOf?: string;
+}
+
+export function formatLabelTarget(target: LabelTarget): string {
+  if (!target.number) return target.title || target.prefix;
+  return target.kind === 'equation'
+    ? `Eq. (${target.number})`
+    : `${target.prefix} ${target.number}`;
 }
 
 export interface FootnoteDef {
@@ -207,9 +221,11 @@ interface ParseContext {
   tabCounter: number;
   directiveCounters: Map<DirectiveKind, number>;
   labels: Map<string, LabelTarget>;
+  labelSuffixes: Map<string, number>;
   footnotesRaw: Map<string, string>;
   footnotes: Map<string, FootnoteDef>;
   footnoteOrder: string[];
+  seenFootnotes?: Set<string>;
   citedKeys: string[];
   citationOrder: Map<string, number>;
   outline: OutlineItem[];
@@ -223,9 +239,11 @@ interface ParseContext {
 
 const VALID_DIRECTIVES = new Set<string>(Object.keys(DIRECTIVE_DISPLAY_NAMES));
 const MAX_PARSE_DEPTH = 32;
+const REF_NAMESPACE = /^(?:eq|sec|thm|lem|prop|cor|def|asm|rem|ex|fig|tab|alg|note|proof|doc):./;
+const VALID_IDENTIFIER = /^[\p{L}\p{N}\p{M}_.:/+-]+$/u;
 const DIRECTIVE_OPEN = /^:::\s*([a-zA-Z]+)(?:\s+(.*))?$/;
-const TRAILING_LABEL = /\s*\{#([\p{L}\p{N}:_+./-]+)\}$/u;
-const LEADING_LABEL = /^\{#([\p{L}\p{N}:_+./-]+)\}/u;
+const TRAILING_LABEL = /\s*\{#([\p{L}\p{N}\p{M}:_+./-]+)\}$/u;
+const LEADING_LABEL = /^\{#([\p{L}\p{N}\p{M}:_+./-]+)\}/u;
 
 type CodeFence = { marker: string; language: string };
 
@@ -297,27 +315,8 @@ export function parseAcademicMarkdown(body: string): ParsedDocument {
   const normalized = body.replace(/\r\n/g, '\n');
   const rawLines = normalized.split('\n');
 
-  // Appendix H1s do not compete with the opening title.
-  const isOpaque = opaqueBlockLines();
-  let directiveDepth = 0;
-  let firstH1IsAppendix = false;
-  let sawH1 = false;
-  let mainH1Count = 0;
-  for (const rawLine of rawLines) {
-    const trimmed = rawLine.trim();
-    if (isOpaque(trimmed)) continue;
-    if (matchDirective(trimmed)) directiveDepth++;
-    if (trimmed === ':::') directiveDepth = Math.max(0, directiveDepth - 1);
-    if (directiveDepth || !/^ {0,3}#\s+/.test(rawLine)) continue;
-    const isAppendix = /^#\s+appendix\b/i.test(trimmed);
-    if (!sawH1) firstH1IsAppendix = isAppendix;
-    sawH1 = true;
-    if (!isAppendix) mainH1Count++;
-  }
-  const titleModeH1 = mainH1Count === 1 && !firstH1IsAppendix;
-
   const ctx: ParseContext = {
-    titleModeH1,
+    titleModeH1: false,
     secCounters: [0, 0, 0],
     appendixMode: false,
     appendixCounter: 0,
@@ -326,6 +325,7 @@ export function parseAcademicMarkdown(body: string): ParsedDocument {
     tabCounter: 0,
     directiveCounters: new Map(),
     labels: new Map(),
+    labelSuffixes: new Map(),
     footnotesRaw: new Map(),
     footnotes: new Map(),
     footnoteOrder: [],
@@ -363,6 +363,25 @@ export function parseAcademicMarkdown(body: string): ParsedDocument {
       contentLines.push({ text: line, lineNum: i + 1 });
     }
   }
+
+  // Appendix H1s do not compete with the opening title.
+  const isOpaque = opaqueBlockLines();
+  let directiveDepth = 0;
+  let firstH1IsAppendix = false;
+  let sawH1 = false;
+  let mainH1Count = 0;
+  for (const { text: rawLine } of contentLines) {
+    const trimmed = rawLine.trim();
+    if (isOpaque(trimmed)) continue;
+    if (matchDirective(trimmed)) directiveDepth++;
+    if (trimmed === ':::') directiveDepth = Math.max(0, directiveDepth - 1);
+    if (directiveDepth || !/^ {0,3}#\s+/.test(rawLine)) continue;
+    const isAppendix = /^#\s+appendix\b/i.test(trimmed);
+    if (!sawH1) firstH1IsAppendix = isAppendix;
+    sawH1 = true;
+    if (!isAppendix) mainH1Count++;
+  }
+  ctx.titleModeH1 = mainH1Count === 1 && !firstH1IsAppendix;
 
   const blocks = parseBlocks(contentLines, ctx);
 
@@ -475,23 +494,20 @@ function parseBlocks(
       const baseName = DIRECTIVE_DISPLAY_NAMES[kind];
       const displayLabel = num !== undefined ? `${baseName} ${num}` : baseName;
 
-      if (meta.label && num !== undefined) {
-        ctx.labels.set(meta.label, {
-          label: meta.label,
-          kind: 'theorem',
-          prefix: baseName,
-          number: String(num),
-          title: meta.title,
-          line: lineNum,
-        });
-      }
+      const label = meta.label && registerLabel(meta.label, {
+        kind: 'theorem',
+        prefix: baseName,
+        number: num === undefined ? '' : String(num),
+        title: meta.title,
+        line: lineNum,
+      }, ctx);
 
       const innerBlocks = parseBlocks(innerLines, ctx, depth + 1);
       blocks.push({
         type: 'directive',
         kind,
         title: meta.title,
-        label: meta.label,
+        label,
         number: num,
         displayLabel,
         blocks: innerBlocks,
@@ -502,9 +518,10 @@ function parseBlocks(
 
     // Display math block `$$...$$` or `$$*`
     if (trimmed.startsWith('$$')) {
-      const starUnnumbered = trimmed.startsWith('$$*');
+      const starMarker = trimmed.slice(2).match(/^(?:\*|[ \t]+\*(?=\s|$))/);
+      const starUnnumbered = starMarker !== null;
       const mathLines: string[] = [];
-      let current = trimmed.slice(starUnnumbered ? 3 : 2);
+      let current = trimmed.slice(2 + (starMarker?.[0].length ?? 0));
       let tail = '';
       i++;
       while (true) {
@@ -522,16 +539,17 @@ function parseBlocks(
       let mathBody = mathLines.join('\n').trim();
       const trailingLabel = tail.match(LEADING_LABEL);
       const innerLabel = mathBody.match(TRAILING_LABEL);
-      let attributeLabel: string | undefined;
-      if (trailingLabel) {
-        attributeLabel = trailingLabel[1];
-        tail = tail.slice(trailingLabel[0].length).trimStart();
-      } else if (innerLabel) {
-        attributeLabel = innerLabel[1];
+      const attributeLabels = [];
+      if (innerLabel) {
+        attributeLabels.push(innerLabel[1]);
         mathBody = mathBody.slice(0, innerLabel.index).trimEnd();
       }
+      if (trailingLabel) {
+        attributeLabels.push(trailingLabel[1]);
+        tail = tail.slice(trailingLabel[0].length).trimStart();
+      }
 
-      const math = registerMathRows(mathBody, attributeLabel, starUnnumbered, lineNum, ctx);
+      const math = registerMathRows(mathBody, attributeLabels, starUnnumbered, lineNum, ctx);
       ctx.hasMath = true;
       blocks.push({ type: 'mathBlock', ...math, line: lineNum });
       if (tail) {
@@ -553,8 +571,12 @@ function parseBlocks(
       }
 
       if (depth > 0) {
+        const label = explicitLabel && registerLabel(explicitLabel, {
+          kind: 'section', prefix: 'Heading', number: '', title: rawTitle, line: lineNum,
+        }, ctx);
         blocks.push({
           type: 'paragraph',
+          ...(label && { label }),
           children: [{ type: 'strong', children: parseInlines(rawTitle, ctx) }],
           line: lineNum,
         });
@@ -572,7 +594,9 @@ function parseBlocks(
           isTitle: true,
           number: '',
           isAppendix: false,
-          label: explicitLabel || 'doc:title',
+          label: registerLabel(explicitLabel || 'doc:title', {
+            kind: 'section', prefix: 'Title', number: '', title: rawTitle, line: lineNum,
+          }, ctx),
           rawText: rawTitle,
           children: parseInlines(rawTitle, ctx),
           line: lineNum,
@@ -632,17 +656,13 @@ function parseBlocks(
         }
       }
 
-      const baseLabel = explicitLabel || `sec:${slugify(rawTitle)}`;
-      let label = baseLabel;
-      for (let suffix = 2; ctx.labels.has(label); suffix++) label = `${baseLabel}-${suffix}`;
-      ctx.labels.set(label, {
-        label,
+      const label = registerLabel(explicitLabel || 'sec:' + slugify(rawTitle), {
         kind: 'section',
         prefix: ctx.appendixMode ? 'Appendix' : 'Section',
         number: number || rawTitle,
         title: rawTitle,
         line: lineNum,
-      });
+      }, ctx);
 
       ctx.outline.push({
         level,
@@ -673,23 +693,16 @@ function parseBlocks(
       const { rawCaption, src, attrs } = figMatch;
       ctx.figCounter++;
       ctx.hasFigures = true;
-      if (attrs.label) {
-        ctx.labels.set(attrs.label, {
-          label: attrs.label,
-          kind: 'figure',
-          prefix: 'Figure',
-          number: String(ctx.figCounter),
-          title: rawCaption,
-          line: lineNum,
-        });
-      }
+      const label = attrs.label && registerLabel(attrs.label, {
+        kind: 'figure', prefix: 'Figure', number: String(ctx.figCounter), title: rawCaption, line: lineNum,
+      }, ctx);
       blocks.push({
         type: 'figure',
         src,
         alt: rawCaption,
         rawCaption,
         caption: parseInlines(rawCaption, ctx),
-        label: attrs.label,
+        label,
         number: ctx.figCounter,
         width: attrs.width,
         line: lineNum,
@@ -719,10 +732,11 @@ function parseBlocks(
       if (i < lines.length) {
         const capMatch = lines[i].text
           .trim()
-          .match(/^(?:Table:|:\s)\s*(.+?)(?:\s*\{#([a-zA-Z0-9:_-]+)\})?$/);
+          .match(/^(?:Table:|:\s)\s*(.+)$/);
         if (capMatch) {
-          rawCaption = capMatch[1].trim();
-          label = capMatch[2];
+          const labelMatch = capMatch[1].match(TRAILING_LABEL);
+          rawCaption = capMatch[1].slice(0, labelMatch?.index).trim();
+          label = labelMatch?.[1];
           i++;
         }
       }
@@ -730,14 +744,9 @@ function parseBlocks(
       ctx.tabCounter++;
       ctx.hasTables = true;
       if (label) {
-        ctx.labels.set(label, {
-          label,
-          kind: 'table',
-          prefix: 'Table',
-          number: String(ctx.tabCounter),
-          title: rawCaption,
-          line: lineNum,
-        });
+        label = registerLabel(label, {
+          kind: 'table', prefix: 'Table', number: String(ctx.tabCounter), title: rawCaption, line: lineNum,
+        }, ctx);
       }
 
       blocks.push({
@@ -811,7 +820,7 @@ function parseBlocks(
           }
           const nestedLines = lines.slice(next, i).map((line) => ({
             ...line,
-            text: line.text.slice(nestedIndent),
+            text: removeIndent(line.text, nestedIndent),
           }));
           item.subBlocks = parseBlocks(nestedLines, ctx, depth + 1);
         }
@@ -851,13 +860,25 @@ function parseBlocks(
   return blocks;
 }
 
+function registerLabel(base: string, target: Omit<LabelTarget, 'label'>, ctx: ParseContext): string {
+  let label = base;
+  if (ctx.labels.has(label)) {
+    let suffix = ctx.labelSuffixes.get(base) ?? 2;
+    do label = base + '-' + suffix++;
+    while (ctx.labels.has(label));
+    ctx.labelSuffixes.set(base, suffix);
+  }
+  ctx.labels.set(label, { ...target, label });
+  return label;
+}
+
 function registerMathRows(
   tex: string,
-  attributeLabel: string | undefined,
+  attributeLabels: string[],
   starred: boolean,
   line: number,
   ctx: ParseContext,
-): Pick<Extract<BlockNode, { type: 'mathBlock' }>, 'tex' | 'label' | 'number' | 'unnumbered'> {
+): Omit<Extract<BlockNode, { type: 'mathBlock' }>, 'type' | 'line'> {
   let env = getDisplayMathEnvironment(tex);
   if (starred && env && !env.endsWith('*')) {
     tex = tex.replace('\\begin{' + env + '}', '\\begin{' + env + '*}')
@@ -868,57 +889,85 @@ function registerMathRows(
   const end = env ? tex.lastIndexOf('\\end{' + env + '}') : tex.length;
   const body = tex.slice(start, end === -1 ? undefined : end);
   const multiRow = env !== undefined && /^(align|gather)\*?$/.test(env);
-  const rows = multiRow ? splitMathRows(body) : [{ start: 0, end: body.length }];
+  const ranges = multiRow ? splitMathRows(body) : [{ start: 0, end: body.length }];
+  const rows = ranges.map((range) => {
+    const { tex: row, labels } = extractMathLabels(body.slice(range.start, range.end));
+    const visible = withoutMathComments(row);
+    const suppressed = isUnnumberedMath(visible);
+    const tag = visible.match(/\\tag\*?\s*\{([^}]*)\}/);
+    return { ...range, row, labels, suppressed, tag };
+  });
   const unnumberedEnv = env ? env.endsWith('*') : starred;
-  const hasLabel = /\\label\{/.test(withoutMathComments(body));
-  let label: string | undefined;
+  // A trailing block attribute belongs to the last row that can carry a reference.
+  let attributeRow = rows.length - 1;
+  if (multiRow && !unnumberedEnv) {
+    while (attributeRow >= 0 && rows[attributeRow].suppressed && !rows[attributeRow].tag) attributeRow--;
+    if (attributeRow < 0) attributeRow = rows.length - 1;
+  }
+  const labels: string[] = [];
   let number: number | undefined;
   const edited: string[] = [tex.slice(0, start)];
   let offset = 0;
 
   for (const [index, range] of rows.entries()) {
-    const row = body.slice(range.start, range.end);
-    const visible = withoutMathComments(row);
-    const rowNumber = !unnumberedEnv && !isUnnumberedMath(visible) ? ++ctx.eqCounter : undefined;
+    const rowNumber = !unnumberedEnv && !range.suppressed && !range.tag ? ++ctx.eqCounter : undefined;
     number ??= rowNumber;
-    const keepLabels = !multiRow || rowNumber !== undefined || unnumberedEnv;
-    const labels = keepLabels
-      ? Array.from(visible.matchAll(/\\label\{([^}]+)\}/g), (match) => match[1].trim())
-      : [];
-    let exportedRow = keepLabels ? row : replaceMathLabels(row, '');
-    if (keepLabels && attributeLabel && index === rows.length - 1 && !hasLabel) {
-      labels.push(attributeLabel);
-      if (env) exportedRow += '\n\\label{' + attributeLabel + '}\n';
-    }
-    if (env && rowNumber === undefined && labels.length && !/\\tag\*?\s*\{/.test(visible)) {
-      exportedRow = replaceMathLabels(exportedRow, '\\tag*{}$&');
-    }
-    for (const key of labels) {
-      label ??= key;
-      ctx.labels.set(key, {
-        label: key,
+    const keepLabels = !multiRow || rowNumber !== undefined || unnumberedEnv || range.tag;
+    const sourceLabels = new Set(keepLabels ? range.labels : []);
+    if (index === attributeRow) attributeLabels.forEach((label) => sourceLabels.add(label));
+    let primary: string | undefined;
+    for (const key of sourceLabels) {
+      const label = registerLabel(key, {
         kind: 'equation',
         prefix: 'Equation',
-        number: rowNumber === undefined ? '' : String(rowNumber),
+        number: range.tag?.[1] ?? (rowNumber === undefined ? '' : String(rowNumber)),
         line,
-      });
+        ...(primary && { aliasOf: primary }),
+      }, ctx);
+      primary ??= label;
+      labels.push(label);
     }
-    edited.push(body.slice(offset, range.start), exportedRow);
+    // amsmath permits one label per row. The exporter writes aliases from that label.
+    const command = env && primary
+      ? '\n' + (rowNumber === undefined && !range.tag ? '\\tag*{}' : '') + '\\label{' + primary + '}\n'
+      : '';
+    // A label on its own line can leave an empty paragraph after extraction.
+    const row = range.row.replace(/\n(?:[ \t]*\n)+/g, '\n');
+    edited.push(body.slice(offset, range.start), command ? row.trimEnd() : row, command);
     offset = range.end;
   }
 
   edited.push(body.slice(offset), end === -1 ? '' : tex.slice(end));
-  return { tex: edited.join(''), label, number, unnumbered: number === undefined };
+  return {
+    tex: edited.join(''),
+    ...(labels.length && { label: labels[0], labels }),
+    ...(multiRow && { rowCount: rows.length }),
+    number,
+    unnumbered: number === undefined,
+  };
 }
 
 function withoutMathComments(tex: string): string {
   return tex.replace(/\\\\|\\%|%[^\n]*/g, (token) => token.startsWith('%') ? '' : token);
 }
 
-function replaceMathLabels(tex: string, replacement: string): string {
-  return tex.replace(/\\\\|\\%|%[^\n]*|\\label\{[^}]*\}/g, (token) => {
-    return token.startsWith('\\label') ? replacement.replace('$&', () => token) : token;
-  });
+/** Separate label commands from math, including the full argument of an invalid label. */
+function extractMathLabels(tex: string): { tex: string; labels: string[] } {
+  const labels: string[] = [];
+  const tokens = /\\\\|\\%|%[^\n]*|\\label\s*\{/g;
+  const parts: string[] = [];
+  let offset = 0;
+  for (let token = tokens.exec(tex); token; token = tokens.exec(tex)) {
+    if (!token[0].startsWith('\\label')) continue;
+    const closing = findMatchingDelimiter(tex, tokens.lastIndex - 1, '{', '}');
+    parts.push(tex.slice(offset, token.index));
+    if (closing === -1) return { tex: parts.join(''), labels };
+    const key = tex.slice(tokens.lastIndex, closing).trim();
+    if (VALID_IDENTIFIER.test(key)) labels.push(key);
+    offset = tokens.lastIndex = closing + 1;
+  }
+  parts.push(tex.slice(offset));
+  return { tex: parts.join(''), labels };
 }
 
 function splitMathRows(body: string): Array<{ start: number; end: number }> {
@@ -926,10 +975,14 @@ function splitMathRows(body: string): Array<{ start: number; end: number }> {
   let braceDepth = 0;
   let envDepth = 0;
   let start = 0;
-  const tokens = /\\%|%[^\n]*|\\begin\{[^}]+\}|\\end\{[^}]+\}|\\\\\*?(?:[ \t]*\[[^\]\n]*\])?|\\[{}]|[{}]/g;
-  for (const match of body.matchAll(tokens)) {
+  const tokens = /\\label\s*\{|\\%|%[^\n]*|\\begin\{[^}]+\}|\\end\{[^}]+\}|\\\\\*?(?:[ \t]*\[[^\]\n]*\])?|\\[{}]|[{}]/g;
+  for (let match = tokens.exec(body); match; match = tokens.exec(body)) {
     const token = match[0];
-    if (token.startsWith('\\begin')) envDepth++;
+    if (token.startsWith('\\label')) {
+      const closing = findMatchingDelimiter(body, tokens.lastIndex - 1, '{', '}');
+      if (closing === -1) break;
+      tokens.lastIndex = closing + 1;
+    } else if (token.startsWith('\\begin')) envDepth++;
     else if (token.startsWith('\\end')) envDepth = Math.max(0, envDepth - 1);
     else if (token === '{') braceDepth++;
     else if (token === '}') braceDepth = Math.max(0, braceDepth - 1);
@@ -958,14 +1011,34 @@ function isBlockBoundary(trimmed: string): boolean {
 }
 
 function leadingIndent(line: string): number {
-  return line.length - line.trimStart().length;
+  return indentation(line, Infinity).columns;
+}
+
+function indentation(line: string, limit: number) {
+  let columns = 0;
+  let index = 0;
+  while (columns < limit && index < line.length) {
+    if (line[index] === ' ') columns++;
+    else if (line[index] === '\t') columns += 4 - columns % 4;
+    else break;
+    index++;
+  }
+  return { columns, index };
+}
+
+function removeIndent(line: string, columns: number): string {
+  const indent = indentation(line, columns);
+  if (indent.columns === columns && columns % 4 === 0) return line.slice(indent.index);
+  // Re-align any remaining tabs when the removed prefix changes the tab stops.
+  const fullIndent = indentation(line, Infinity);
+  return ' '.repeat(Math.max(0, fullIndent.columns - columns)) + line.slice(fullIndent.index);
 }
 
 function matchListLine(line: string) {
   const match = line.match(/^([ \t]*)(?:[-*+]|(\d{1,9})[.)])\s+(.+)$/);
   if (!match) return null;
   return {
-    indent: match[1].length,
+    indent: leadingIndent(match[1]),
     ordered: match[2] !== undefined,
     start: match[2] === undefined ? undefined : Number(match[2]),
     content: match[3].trim(),
@@ -975,18 +1048,22 @@ function matchListLine(line: string) {
 function isTableSeparator(line: string): boolean {
   if (!line.startsWith('|')) return false;
   const cells = splitTableRow(line);
-  return cells.length > 0 && cells.every((c) => /^:?-{2,}:?$/.test(c.trim()));
+  return cells.length > 0 && cells.every((c) => /^:?-+:?$/.test(c.trim()));
 }
 
 function splitTableRow(line: string): string[] {
   const cells: string[] = [];
+  let codeSpan: ReturnType<typeof makeCodeSpanFinder> | undefined;
   let start = line.startsWith('|') ? 1 : 0;
   for (let i = start; i < line.length; i++) {
     if (line[i] === '\\') {
       i++;
-    } else if (line[i] === '`' || line[i] === '$') {
-      const span = line[i] === '`' ? findCodeSpan(line, i) : undefined;
-      const end = span?.end ?? (line[i] === '$' ? findClosingInlineMath(line, i) : -1);
+    } else if (line[i] === '`') {
+      codeSpan ??= makeCodeSpanFinder(line);
+      const run = codeSpan(i);
+      i = (run.end ?? run.openEnd) - 1;
+    } else if (line[i] === '$') {
+      const end = findClosingInlineMath(line, i);
       if (end !== -1) i = end - 1;
     } else if (line[i] === '|') {
       cells.push(line.slice(start, i).trim());
@@ -1015,7 +1092,7 @@ function parseDirectiveHeader(rest: string): { label?: string; title?: string } 
   if (brace) {
     const inside = brace[1];
     const trailing = brace[2].trim();
-    const labelMatch = inside.match(/(?:^|\s)#([\p{L}\p{N}:_+./-]+)/u);
+    const labelMatch = inside.match(/(?:^|\s)#([\p{L}\p{N}\p{M}:_+./-]+)(?=\s|$)/u);
     const titleMatch = inside.match(/"([^"]+)"|'([^']+)'/);
     return {
       label: labelMatch ? labelMatch[1] : undefined,
@@ -1027,7 +1104,7 @@ function parseDirectiveHeader(rest: string): { label?: string; title?: string } 
 }
 
 function parseAttrs(attrStr: string): { label?: string; width?: string } {
-  const labelMatch = attrStr.match(/(?:^|\s)#([\p{L}\p{N}:_+./-]+)/u);
+  const labelMatch = attrStr.match(/(?:^|\s)#([\p{L}\p{N}\p{M}:_+./-]+)(?=\s|$)/u);
   const widthMatch = attrStr.match(FIGURE_WIDTH_ATTR_REGEX);
   return {
     label: labelMatch ? labelMatch[1] : undefined,
@@ -1049,7 +1126,11 @@ function registerCitationKeys(keys: string[], ctx: InlineContext) {
 }
 
 function registerFootnote(id: string, ctx: InlineContext, depth: number) {
-  if (!ctx.footnoteOrder.includes(id)) ctx.footnoteOrder.push(id);
+  const seen = ctx.seenFootnotes ??= new Set(ctx.footnoteOrder);
+  if (!seen.has(id)) {
+    seen.add(id);
+    ctx.footnoteOrder.push(id);
+  }
   const raw = ctx.footnotesRaw.get(id);
   if (raw === undefined || ctx.footnotes.has(id)) return;
   const footnote: FootnoteDef = { id, raw, number: ctx.footnotes.size + 1, children: [] };
@@ -1063,6 +1144,14 @@ export function parseInlines(text: string, ctx: InlineContext, depth = 0): Inlin
   let i = 0;
   let textBuf = '';
 
+  const latexCitePattern = /\\(cite[pt]?)(?:\[([^\[\]\r\n]*)\])?(?:\[([^\[\]\r\n]*)\])?\{([\p{L}\p{N}\p{M}_.:/+,\s-]+)\}/yu;
+  const latexRefPattern = /\\(eqref|autoref|ref)\{\s*([\p{L}\p{N}\p{M}_.:/+-]+)\s*\}/yu;
+  const footnotePattern = /\[\^([^\s\[\]]+)\]/y;
+  const bracketCitation = /\[(@[^\[\]]+)\]/y;
+  let codeSpan: ReturnType<typeof makeCodeSpanFinder> | undefined;
+  let brackets: Map<number, number> | undefined;
+  let parens: Map<number, number> | undefined;
+
   const flushText = () => {
     if (textBuf) {
       nodes.push({ type: 'text', value: textBuf });
@@ -1073,35 +1162,30 @@ export function parseInlines(text: string, ctx: InlineContext, depth = 0): Inlin
   while (i < text.length) {
     // Escaped character `\$`, `\*`, `\\`
     if (text[i] === '\\' && i + 1 < text.length) {
-      const rest = text.slice(i);
-
       // LaTeX citations: \cite{a,b}, \citep{a,b}, \citet{a}
-      const latexCite = rest.match(/^\\(cite[pt]?)(?:\[([^\]]*)\])?(?:\[([^\]]*)\])?\{([^}]+)\}/);
+      latexCitePattern.lastIndex = i;
+      const latexCite = latexCitePattern.exec(text);
       if (latexCite) {
-        flushText();
-        const command = latexCite[1] as 'cite' | 'citep' | 'citet';
-        const prenote = latexCite[3] === undefined ? undefined : latexCite[2]?.trim();
-        const locator = (latexCite[3] ?? latexCite[2])?.trim() || undefined;
-        const keys = latexCite[4]
-          .split(',')
-          .map((k) => k.trim())
-          .filter(Boolean);
-        registerCitationKeys(keys, ctx);
-        nodes.push({ type: 'citation', keys, command, locator, ...(prenote !== undefined && { prenote }) });
-        i += latexCite[0].length;
-        continue;
+        const keys = latexCite[4].split(',').map((key) => key.trim());
+        if (keys.every((key) => VALID_IDENTIFIER.test(key))) {
+          flushText();
+          const command = latexCite[1] as 'cite' | 'citep' | 'citet';
+          const prenote = latexCite[3] === undefined ? undefined : latexCite[2]?.trim();
+          const locator = (latexCite[3] ?? latexCite[2])?.trim() || undefined;
+          registerCitationKeys(keys, ctx);
+          nodes.push({ type: 'citation', keys, command, locator, ...(prenote !== undefined && { prenote }) });
+          i = latexCitePattern.lastIndex;
+          continue;
+        }
       }
 
-      // LaTeX cross-reference: \ref{...}, \eqref{...}, \autoref{...}
-      const latexRef = rest.match(/^\\(eqref|autoref|ref)\{([^}]+)\}/);
+      // LaTeX cross-references share the same identifier grammar as definitions.
+      latexRefPattern.lastIndex = i;
+      const latexRef = latexRefPattern.exec(text);
       if (latexRef) {
         flushText();
-        nodes.push({
-          type: 'ref',
-          label: latexRef[2].trim(),
-          isEqRef: latexRef[1] === 'eqref',
-        });
-        i += latexRef[0].length;
+        nodes.push({ type: 'ref', label: latexRef[2], isEqRef: latexRef[1] === 'eqref' });
+        i = latexRefPattern.lastIndex;
         continue;
       }
 
@@ -1118,7 +1202,7 @@ export function parseInlines(text: string, ctx: InlineContext, depth = 0): Inlin
       const end = findClosingInlineMath(text, i);
       if (end !== -1) {
         flushText();
-        const tex = text.slice(i + 1, end - 1);
+        const { tex } = extractMathLabels(text.slice(i + 1, end - 1));
         ctx.hasMath = true;
         nodes.push({ type: 'mathInline', tex });
         i = end;
@@ -1128,91 +1212,61 @@ export function parseInlines(text: string, ctx: InlineContext, depth = 0): Inlin
 
     // Inline code `` `...` ``
     if (text[i] === '`') {
-      const span = findCodeSpan(text, i);
-      if (span) {
+      codeSpan ??= makeCodeSpanFinder(text);
+      const run = codeSpan(i);
+      if (run.end !== undefined) {
         flushText();
-        nodes.push({ type: 'code', value: span.value });
-        i = span.end;
-        continue;
+        nodes.push({ type: 'code', value: text.slice(run.openEnd, run.end - (run.openEnd - i)) });
+      } else {
+        textBuf += text.slice(i, run.openEnd);
       }
-      const run = text.slice(i).match(/^`+/)![0];
-      textBuf += run;
-      i += run.length;
+      i = run.end ?? run.openEnd;
       continue;
     }
 
-    // Footnote reference `[^id]`
     if (text[i] === '[' && text[i + 1] === '^') {
-      const end = text.indexOf(']', i + 2);
-      if (end !== -1) {
-        const id = text.slice(i + 2, end).trim();
-        if (id && !id.includes(' ')) {
-          flushText();
-          registerFootnote(id, ctx, depth);
-          nodes.push({ type: 'footnoteRef', id });
-          i = end + 1;
-          continue;
-        }
+      footnotePattern.lastIndex = i;
+      const match = footnotePattern.exec(text);
+      if (match) {
+        flushText();
+        registerFootnote(match[1], ctx, depth);
+        nodes.push({ type: 'footnoteRef', id: match[1] });
+        i = footnotePattern.lastIndex;
+        continue;
       }
     }
 
-    // Bracketed citation or cross-reference: `[@key1; @key2, p. 4]` or `[@eq:loss]`
     if (text[i] === '[' && text[i + 1] === '@') {
-      const end = text.indexOf(']', i + 2);
-      if (end !== -1) {
-        const inside = text.slice(i + 1, end).trim();
-        // Check if single cross-reference `[@eq:...]` / `[@sec:...]` / `[@thm:...]` / `[@fig:...]` / `[@tab:...]`
-        const crossRef = inside.match(
-          /^@((?:eq|sec|thm|lem|prop|cor|def|asm|rem|fig|tab|alg):[\p{L}\p{N}:_+./-]+)$/u,
-        );
-        if (crossRef) {
-          flushText();
-          const label = crossRef[1];
-          nodes.push({
-            type: 'ref',
-            label,
-            isEqRef: label.startsWith('eq:'),
-          });
-          i = end + 1;
-          continue;
-        }
-
-        // Otherwise bibliographic citation list
-        const citeParts = inside.split(';').map((p) => p.trim());
-        const keys: string[] = [];
-        let locator: string | undefined;
-        let valid = true;
-        for (const part of citeParts) {
-          const m = part.match(/^@([a-zA-Z0-9_.:/+-]+)(?:,\s*(.+))?$/);
-          if (!m) {
-            valid = false;
-            break;
-          }
-          keys.push(m[1]);
-          if (m[2]) locator = m[2].trim();
-        }
-        if (valid && keys.length > 0) {
-          flushText();
-          registerCitationKeys(keys, ctx);
-          nodes.push({ type: 'citation', keys, command: 'citep', locator });
-          i = end + 1;
-          continue;
-        }
+      bracketCitation.lastIndex = i;
+      const match = bracketCitation.exec(text);
+      const items = match && match[1].split(';')
+        .map((part) => part.trim().match(/^@([\p{L}\p{N}\p{M}_.:/+-]+)(?:,\s*(.+))?$/u));
+      if (items && items.every((item) => item !== null)) {
+        flushText();
+        appendCitationGroup(items, nodes, ctx);
+        i = bracketCitation.lastIndex;
+        continue;
       }
     }
 
-    // Markdown links and images share the same balanced label and destination syntax.
+    // Use one delimiter index per inline string, even for unmatched runs.
     if (text[i] === '[' || (text[i] === '!' && text[i + 1] === '[')) {
       const image = text[i] === '!';
-      const destination = matchLinkDestination(text, image ? i + 1 : i);
-      if (destination) {
-        flushText();
-        const { label, url, end } = destination;
-        nodes.push(image
-          ? { type: 'image', alt: label.replace(/\\([\[\]\\])/g, '$1'), src: url }
-          : { type: 'link', text: parseInlines(label, ctx, depth + 1), url });
-        i = end;
-        continue;
+      const start = image ? i + 1 : i;
+      brackets ??= indexDelimiterPairs(text, '[', ']');
+      const bracket = brackets.get(start);
+      if (bracket !== undefined && text[bracket + 1] === '(') {
+        parens ??= indexDelimiterPairs(text, '(', ')');
+        const paren = parens.get(bracket + 1);
+        if (paren !== undefined) {
+          flushText();
+          const { label, url, end } = linkDestination(text, start, bracket, paren);
+          nodes.push(image
+            ? { type: 'image', alt: label.replace(/\\([\[\]\\])/g, '$1'), src: url }
+            : { type: 'link', text: parseInlines(label, ctx, depth + 1), url });
+          i = end;
+          continue;
+        }
       }
     }
 
@@ -1296,16 +1350,68 @@ function findClosingInlineMath(text: string, open: number): number {
   return -1;
 }
 
-function findCodeSpan(text: string, start: number): { value: string; end: number } | undefined {
-  const marker = text.slice(start).match(/^`+/)![0];
-  const runs = /`+/g;
-  runs.lastIndex = start + marker.length;
-  for (let run = runs.exec(text); run; run = runs.exec(text)) {
-    if (run[0].length === marker.length) {
-      const value = text.slice(start + marker.length, run.index);
-      return { value, end: runs.lastIndex };
+function appendCitationGroup(items: RegExpMatchArray[], nodes: InlineNode[], ctx: InlineContext) {
+  let keys: string[] = [];
+  let locator: string | undefined;
+  let emitted = false;
+  const separator = () => {
+    if (emitted) nodes.push({ type: 'text', value: '; ' });
+    emitted = true;
+  };
+  const flush = () => {
+    if (!keys.length) return;
+    separator();
+    registerCitationKeys(keys, ctx);
+    nodes.push({ type: 'citation', keys, command: 'citep', locator });
+    keys = [];
+    locator = undefined;
+  };
+  for (const [, key, note] of items) {
+    if (REF_NAMESPACE.test(key) && !note) {
+      flush();
+      separator();
+      nodes.push({ type: 'ref', label: key, isEqRef: key.startsWith('eq:') });
+    } else {
+      keys.push(key);
+      if (note) locator = note.trim();
     }
   }
+  flush();
+}
+
+function makeCodeSpanFinder(text: string) {
+  const startsByLength = new Map<number, number[]>();
+  for (const run of text.matchAll(/`+/g)) {
+    const length = run[0].length;
+    if (!startsByLength.has(length)) startsByLength.set(length, []);
+    startsByLength.get(length)!.push(run.index);
+  }
+  const marker = /`+/y;
+  return (start: number) => {
+    marker.lastIndex = start;
+    const length = marker.exec(text)![0].length;
+    const openEnd = marker.lastIndex;
+    const candidates = startsByLength.get(length) ?? [];
+    let lo = 0;
+    let hi = candidates.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (candidates[mid] < openEnd) lo = mid + 1;
+      else hi = mid;
+    }
+    return { openEnd, end: lo < candidates.length ? candidates[lo] + length : undefined };
+  };
+}
+
+function indexDelimiterPairs(text: string, open: string, close: string): Map<number, number> {
+  const starts: number[] = [];
+  const pairs = new Map<number, number>();
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === '\\') i++;
+    else if (text[i] === open) starts.push(i);
+    else if (text[i] === close && starts.length) pairs.set(starts.pop()!, i);
+  }
+  return pairs;
 }
 
 function findUnescapedDelimiter(text: string, delimiter: string, start: number): number {
@@ -1329,9 +1435,15 @@ function matchLinkDestination(text: string, start: number) {
   if (bracket === -1 || text[bracket + 1] !== '(') return null;
   const paren = findMatchingDelimiter(text, bracket + 1, '(', ')');
   if (paren === -1) return null;
+  return linkDestination(text, start, bracket, paren);
+}
+
+function linkDestination(text: string, start: number, bracket: number, paren: number) {
+  const destination = text.slice(bracket + 2, paren).trim();
+  const path = destination.replace(/\s+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\([^()]*\))$/, '');
   return {
     label: text.slice(start + 1, bracket),
-    url: text.slice(bracket + 2, paren).trim().replace(/\\([()\\])/g, '$1'),
+    url: path.replace(/^<([^<>]*)>$/, '$1').replace(/\\([()\\])/g, '$1'),
     end: paren + 1,
   };
 }

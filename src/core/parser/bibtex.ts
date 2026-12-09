@@ -13,6 +13,7 @@ function cleanLatexText(input: string): string {
         const letter = symbolLetter ?? bracedLetter ?? spacedLetter;
         return letter.replace(/^\\/, '') + LATEX_ACCENTS[symbol ?? command];
       })
+    .replace(/\\(?:emph|text(?:bf|it|md|rm|sc|sf|sl|tt|up))\s*(?=\{)/g, '')
     .replace(/[{}]/g, '')
     .replace(/\\&/g, '&')
     .replace(/--/g, '–')
@@ -36,8 +37,8 @@ function parseAuthorList(rawAuthor: string): string[] {
   authors.push(rawAuthor.slice(start));
 
   return authors.map((part, index) => {
-    if (index === authors.length - 1 && /^others$/i.test(part.trim())) return 'et al.';
     const cleaned = cleanLatexText(part);
+    if (index === authors.length - 1 && /^others$/i.test(cleaned)) return 'et al.';
     if (!part.trimStart().startsWith('{') && cleaned.includes(',')) {
       const [last, ...rest] = cleaned.split(',').map((s) => s.trim());
       return (rest.join(' ') + ' ' + last).trim();
@@ -61,14 +62,29 @@ export function parseBibtex(source: string): BibEntry[] {
   const text = source || '';
   const strings = new Map<string, string>();
   const entryStart = /%[^\n]*|@([a-z]+)\s*([({])/gi;
+  const recoveryStart = /^[ \t]*@[a-z]+\s*[({]/gim;
+  let recovery = false;
 
   for (let match = entryStart.exec(text); match; match = entryStart.exec(text)) {
     if (!match[1]) continue; // Comment outside an entry.
     const type = match[1].toLowerCase();
     const close = match[2] === '{' ? '}' : ')';
     const start = entryStart.lastIndex;
-    const end = findBibValueEnd(text, start, close, type !== 'comment');
-    if (end === -1) break;
+    // Once an entry is unbalanced, resynchronize on line-start entries. Limit
+    // later recovery scans to one candidate at a time.
+    if (recovery) recoveryStart.lastIndex = start;
+    const nextEntry = recovery ? recoveryStart.exec(text)?.index : undefined;
+    const limit = nextEntry ?? text.length;
+    const end = findBibValueEnd(text, start, close, type !== 'comment', limit);
+    if (end === -1) {
+      recoveryStart.lastIndex = start;
+      const next = recoveryStart.exec(text);
+      if (!next) break;
+      recovery = true;
+      entryStart.lastIndex = next.index;
+      continue;
+    }
+    recovery = false;
     const raw = text.slice(match.index, end + 1);
     const inner = text.slice(start, end);
     entryStart.lastIndex = end + 1;
@@ -81,11 +97,10 @@ export function parseBibtex(source: string): BibEntry[] {
       continue;
     }
 
-    const commaIdx = inner.indexOf(',');
-    if (commaIdx === -1) continue;
-
-    const key = inner.slice(0, commaIdx).trim();
-    const fields = parseBibFields(inner.slice(commaIdx + 1), strings);
+    const entryKey = inner.match(/^(?:\s|%[^\n]*)*([^,\s%]+)(?:\s|%[^\n]*)*,/);
+    if (!entryKey) continue;
+    const key = entryKey[1];
+    const fields = parseBibFields(inner.slice(entryKey[0].length), strings);
 
     const authors = parseAuthorList(fields.author || fields.editor || '');
     const year = cleanLatexText(fields.year || fields.date?.slice(0, 4) || 'n.d.');
@@ -114,20 +129,25 @@ export function parseBibtex(source: string): BibEntry[] {
   return entries;
 }
 
-function findBibValueEnd(text: string, start: number, delimiter: string, allowQuotedValues: boolean): number {
+function findBibValueEnd(
+  text: string, start: number, delimiter: string, inEntry: boolean, limit = text.length,
+): number {
   let depth = 0;
   let quoted = false;
-  for (let i = start; i < text.length; i++) {
+  for (let i = start; i < limit; i++) {
     const ch = text[i];
     if (ch === '\\') {
       i++;
+    } else if (ch === '%' && inEntry && depth === 0 && !quoted) {
+      const next = text.indexOf('\n', i);
+      i = next === -1 ? limit : next;
     } else if (depth === 0 && !quoted && ch === delimiter) {
       return i;
     } else if (ch === '{') {
       depth++;
     } else if (ch === '}') {
       depth--;
-    } else if (ch === '"' && depth === 0 && allowQuotedValues) {
+    } else if (ch === '"' && depth === 0 && inEntry) {
       quoted = !quoted;
     }
   }
@@ -136,9 +156,9 @@ function findBibValueEnd(text: string, start: number, delimiter: string, allowQu
 
 function parseBibFields(source: string, strings: Map<string, string>): Record<string, string> {
   const fields: Record<string, string> = {};
-  const whitespace = /\s*/y;
-  const field = /[\s,]*([a-zA-Z0-9_-]+)\s*=\s*/y;
-  const bareValue = /[^\s,#]+/y;
+  const whitespace = /(?:\s|%[^\n]*)*/y;
+  const field = /(?:[\s,]|%[^\n]*)*([a-zA-Z0-9_-]+)(?:\s|%[^\n]*)*=(?:\s|%[^\n]*)*/y;
+  const bareValue = /[^\s,%#]+/y;
   let i = 0;
 
   while (i < source.length) {
@@ -221,7 +241,7 @@ export function formatInlineCitation(
 
 export function formatShortAuthors(authors: string[]): string {
   if (authors.length === 0) return 'Anonymous';
-  if (authors.length === 1) return getAuthorLastName(authors[0]);
+  if (authors.length === 1) return authors[0] === 'et al.' ? 'et al.' : getAuthorLastName(authors[0]);
   if (authors.length === 2 && authors[1] !== 'et al.') {
     return `${getAuthorLastName(authors[0])} & ${getAuthorLastName(authors[1])}`;
   }

@@ -23,8 +23,9 @@ export function parseFrontmatterDocument(rawMarkdown: string): {
   body: string;
 } {
   const normalized = rawMarkdown.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
-  const afterOpening = normalized.slice(4);
-  const closing = normalized.startsWith('---\n') && afterOpening.match(/^---(?:\n|$)/m);
+  const opening = normalized.match(/^---[ \t]*\n/);
+  const afterOpening = opening ? normalized.slice(opening[0].length) : '';
+  const closing = afterOpening.match(/^---[ \t]*(?:\n|$)/m);
 
   if (!closing) {
     const h1 = stripFencedCode(normalized).match(/^ {0,3}#[ \t]+(.+)$/m);
@@ -39,7 +40,7 @@ export function parseFrontmatterDocument(rawMarkdown: string): {
 
   const closingIndex = closing.index!;
   const yamlSource = afterOpening.slice(0, closingIndex);
-  const body = afterOpening.slice(closingIndex + closing[0].length).replace(/^\n+/, '');
+  const body = afterOpening.slice(closingIndex + closing[0].length).replace(/^(?:[ \t]*\n)+/, '');
   const parsed = readMetadata(yamlSource);
 
   const authors = normalizeAuthors(parsed.authors);
@@ -95,7 +96,7 @@ function normalizeAuthors(input: unknown): Author[] {
   if (typeof input === 'string' && input.trim()) {
     return [{ name: input.trim(), affiliation: '' }];
   }
-  if (!Array.isArray(input) || input.length === 0) {
+  if (!Array.isArray(input)) {
     return DEFAULT_METADATA.authors.map((a) => ({ ...a }));
   }
 
@@ -137,5 +138,5 @@ export function serializeFrontmatterDocument(metadata: PaperMetadata, body: stri
   };
 
   const yamlText = stringifyYaml(frontmatterObj, { lineWidth: 100 }).trim();
-  return `---\n${yamlText}\n---\n\n${body.trimStart()}`;
+  return `---\n${yamlText}\n---\n\n${body.replace(/^(?:[ \t]*\r?\n)+/, '')}`;
 }

@@ -130,7 +130,56 @@ See [@eq:d].
     expect(tex).toContain(String.raw`\label{eq:c}`);
     expect(tex).not.toContain(String.raw`\label{eq:b}`);
     expect(tex).toContain(String.raw`\tag*{}\label{eq:d}`);
-    expect(tex).toContain(String.raw`\eqref{eq:d}`);
+    expect(tex).toContain(String.raw`\hyperref[eq:d]{Equation}`);
+  });
+
+  it('writes all equation aliases and keeps malformed identifiers out of LaTeX commands', () => {
+    const body = String.raw`$$ x\label{eq:primary}\label{eq:alias}\label{bad{group}}\label{bad%label} $$ {#eq:attribute}
+$$ y\label{eq:primary} $$
+$$
+\begin{align}
+a=1
+\label{eq:row}
+\\
+b=2\nonumber
+\end{align}
+$$ {#eq:row-alias}
+
+See [@eq:primary; @eq:alias; @eq:attribute; @eq:primary-2].
+
+Invalid \cite{two words}, \ref{bad%label} and inline $\label{bad%label}$. Missing [@eq:missing].
+`;
+    const { tex, warnings } = exportToLatex({ ...paper, body });
+    expect(tex).toContain(String.raw`\ReviseLabelAliases{eq:primary}{\ReviseAlias{eq:alias}\ReviseAlias{eq:attribute}}`);
+    expect(tex.match(/\\label\{eq:primary\}/g)).toHaveLength(1);
+    expect(tex).toContain(String.raw`\label{eq:primary-2}`);
+    expect(tex).toContain(String.raw`\ReviseLabelAliases{eq:row}{\ReviseAlias{eq:row-alias}}`);
+    const align = tex.match(/\\begin\{align\}([\s\S]*?)\\end\{align\}/)?.[1];
+    expect(align).not.toMatch(/\n[ \t]*\n/);
+    expect(tex).toContain(String.raw`\eqref{eq:alias}`);
+    expect(tex).not.toMatch(/\\(?:label|ref|cite)\{(?:bad|two words)/);
+    expect(tex).not.toContain('$$');
+    expect(warnings).toEqual([expect.stringContaining('eq:missing')]);
+  });
+
+  it('exports links to unnumbered targets and keeps inline code and URL punctuation literal', () => {
+    const body = [
+      '::: note {#note:anchor "A note"}', '## Local {#sec:anchor}', ':::', '',
+      'See [@note:anchor; @sec:anchor], `"a–b"`, [safe](https://example.test/?q=$5), and [plain](data:text/plain,hello).',
+    ].join('\n');
+    const { tex, warnings } = exportToLatex({ ...paper, body });
+    expect(tex).toContain(String.raw`\hypertarget{note:anchor}{}`);
+    expect(tex).toContain(String.raw`\hypertarget{sec:anchor}{\textbf{Local}}`);
+    expect(tex).toContain(String.raw`\hyperlink{note:anchor}{A note}; \hyperlink{sec:anchor}{Local}`);
+    expect(tex).toContain(String.raw`\texttt{\textquotedbl{}a–b\textquotedbl{}}`);
+    expect(tex).toContain(String.raw`\href{https://example.test/?q=\string$5}{safe}`);
+    expect(tex).not.toContain('data:text');
+    expect(warnings).toEqual([expect.stringContaining('unsupported link scheme')]);
+  });
+
+  it('exports an empty author list without an empty paragraph in the author command', () => {
+    const { tex } = exportToLatex({ ...paper, metadata: { ...paper.metadata, authors: [] } });
+    expect(tex).toContain(String.raw`\author{}`);
   });
 
   it('warns and terminates on cyclic and undefined footnotes', () => {

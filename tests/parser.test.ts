@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  formatLabelTarget,
   formatInlineCitation,
   parseAcademicMarkdown,
   parseBibtex,
@@ -308,5 +309,125 @@ First [@main/v1.2+build:_x-y], note[^n], then [@last].
     expect(computeDocumentStats(body, '')).toMatchObject({
       equationCount: 1, citationCount: 2, estimatedPages: 1.1,
     });
+  });
+
+  it('retains equation aliases, local anchors, and distinct labels across duplicate definitions', () => {
+    const parsed = parseAcademicMarkdown(String.raw`# Title
+$$ x\label{eq:x}\label{eq:alternate} $$ {#eq:attribute}
+$$
+\begin{align}
+a=1\label{eq:x}\\
+b=2\nonumber
+\end{align}
+$$ {#eq:row}
+$$ * z $$ {#eq:unnumbered}
+
+::: note {#note:local "Read this"}
+### Local heading {#sec:local}
+:::
+
+::: theorem {#thm:same}
+One
+:::
+::: theorem {#thm:same}
+Two
+:::
+
+![One](one.png){#fig:shared}
+![Two](two.png){#fig:shared}
+
+| A |
+| - |
+Table: Data {#tab:résumé}
+
+| B |
+| - |
+Table: More data {#tab:résumé}
+`);
+    const first = parsed.blocks[1];
+    expect(first).toMatchObject({ label: 'eq:x', labels: ['eq:x', 'eq:alternate', 'eq:attribute'] });
+    expect(parsed.labels.get('eq:alternate')).toMatchObject({ number: '1', aliasOf: 'eq:x' });
+    expect(parsed.labels.get('eq:row')).toMatchObject({ number: '2', aliasOf: 'eq:x-2' });
+    expect(parsed.labels.get('eq:x')).toMatchObject({ number: '1' });
+    expect(formatLabelTarget(parsed.labels.get('eq:unnumbered')!)).toBe('Equation');
+    expect(parsed.labels.get('note:local')).toMatchObject({ number: '', title: 'Read this' });
+    expect(parsed.labels.get('sec:local')).toMatchObject({ number: '', title: 'Local heading' });
+    for (const key of ['thm:same-2', 'fig:shared-2', 'tab:résumé-2']) {
+      expect(parsed.labels.get(key)?.number).toBe('2');
+    }
+    expect(parsed.outline).toEqual([]);
+  });
+
+  it('recognizes grouped references, Unicode citation keys and title headings outside footnotes', () => {
+    const parsed = parseAcademicMarkdown(String.raw`# Study
+
+Read [@eq:first; @eq:second; @réf/研究] and \cite{Müller2025}.[^n]
+Invalid \cite{two words} and \ref{bad%label}.
+
+[^n]: Note.
+  # A heading-shaped continuation
+`);
+    expect(parsed.documentTitle).toBe('Study');
+    expect(parsed.citedKeys).toEqual(['réf/研究', 'Müller2025']);
+    const paragraph = parsed.blocks[1];
+    expect(paragraph.type === 'paragraph' && paragraph.children.filter((node) => node.type === 'ref'))
+      .toEqual([
+        { type: 'ref', label: 'eq:first', isEqRef: true },
+        { type: 'ref', label: 'eq:second', isEqRef: true },
+      ]);
+    expect(parsed.footnotes.get('n')?.raw).toContain('# A heading-shaped continuation');
+  });
+
+  it('recovers BibTeX entries after malformed fields and recognizes comments between valid fields', () => {
+    const entries = parseBibtex(String.raw`@comment{unclosed
+@book{broken, title = "Missing { brace"
+@article{survives,
+  % This would prematurely end an entry: } "
+  author = {Müller, Rene and {others}},
+  title = {\emph{A 100% test}},
+  year = % a comment before the value
+  2025
+}
+@article{following, title = {Still here}}
+`);
+    expect(entries.map((entry) => entry.key)).toEqual(['survives', 'following']);
+    expect(entries[0]).toMatchObject({ title: 'A 100% test', year: '2025', authors: ['Rene Müller', 'et al.'] });
+  });
+
+  it('round-trips empty author lists and first-line indentation', () => {
+    const input = parseFrontmatterDocument('--- \nauthors: []\n--- \n\n    code\n');
+    expect(input.metadata.authors).toEqual([]);
+    expect(input.body).toBe('    code\n');
+    expect(parseFrontmatterDocument(serializeFrontmatterDocument(input.metadata, input.body)))
+      .toEqual(input);
+  });
+
+  it('handles long unmatched delimiter sequences and separates link titles', () => {
+    const unmatchedTicks = Array.from({ length: 250 }, (_, index) => '`'.repeat(index + 1)).join(' x ');
+    const unmatched = 'Text ' + '['.repeat(50_000) + ' ' + '\\\\'.repeat(30_000) + ' ' + unmatchedTicks;
+    const parsed = parseAcademicMarkdown(unmatched + '\n\n[Link](https://example.test/a(b) "title")');
+    expect(parsed.blocks[0]).toMatchObject({ type: 'paragraph', children: [{ value: expect.stringContaining('['.repeat(50_000)) }] });
+    expect(parsed.blocks[1]).toMatchObject({ children: [{ type: 'link', url: 'https://example.test/a(b)' }] });
+    const list = parseAcademicMarkdown('- First\n  - Nested\n  \t- Deeper\n    - Same depth');
+    expect(list.blocks[0]).toMatchObject({ items: [{
+      subBlocks: [{ type: 'list', items: [{
+        children: [{ value: 'Nested' }],
+        subBlocks: [{ type: 'list', items: [
+          { children: [{ value: 'Deeper' }] },
+          { children: [{ value: 'Same depth' }] },
+        ] }],
+      }] }],
+    }] });
+  });
+
+  it('counts math rows and citations only in referenced footnote definitions', () => {
+    const body = String.raw`
+$$ \begin{align}a=1\\b=2\notag\\c=3\end{align} $$
+First[^used], then repeated[^used].
+
+[^used]: [@keep]
+[^unused]: [@ignore]
+`;
+    expect(computeDocumentStats(body, '')).toMatchObject({ equationCount: 3, citationCount: 1 });
   });
 });

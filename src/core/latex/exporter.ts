@@ -3,6 +3,7 @@ import type { Author, LocalAsset, PaperDocument } from '../../types/document';
 import {
   DIRECTIVE_DISPLAY_NAMES,
   NUMBERED_DIRECTIVES,
+  formatLabelTarget,
   parseAcademicMarkdown,
   parseBibtex,
   parseInlines,
@@ -29,24 +30,33 @@ export interface LatexExportResult {
 }
 
 export function escapeLatex(text: string): string {
-  return text
+  return escapeLatexCharacters(text
     .replace(/(^|[\s([{-])"(\S)/g, "$1``$2")
     .replace(/"/g, "''")
-    .replace(/[\\&%$#_{}~^–—]/g, (character) => {
-      switch (character) {
-        case '\\': return '\\textbackslash{}';
-        case '~': return '\\textasciitilde{}';
-        case '^': return '\\textasciicircum{}';
-        case '—': return '---';
-        case '–': return '--';
-        default: return '\\' + character;
-      }
-    });
+    .replace(/—/g, '---')
+    .replace(/–/g, '--'));
+}
+
+function escapeLatexCharacters(text: string): string {
+  return text.replace(/[\\&%$#_{}~^]/g, (character) => {
+    switch (character) {
+      case '\\': return '\\textbackslash{}';
+      case '~': return '\\textasciitilde{}';
+      case '^': return '\\textasciicircum{}';
+      default: return '\\' + character;
+    }
+  });
+}
+
+function escapeLatexCode(text: string): string {
+  return escapeLatexCharacters(text).replace(/"/g, '\\textquotedbl{}')
+    .replace(/`/g, '\\textasciigrave{}');
 }
 
 export function escapeLatexUrl(url: string): string {
   return url.replace(/[{}\\]/g, (character) => encodeURIComponent(character))
-    .replace(/[%#]/g, '\\$&');
+    .replace(/[%#]/g, '\\$&')
+    .replace(/\$/g, () => '\\string$');
 }
 
 function escapeOptionalArgument(text: string): string {
@@ -139,9 +149,9 @@ function renderGraphic(src: string, state: RenderState, width?: string): string 
     state.warnings.add(`Figure "${src}" uses SVG, which pdfLaTeX cannot include directly. Convert it to PDF or PNG.`);
     return `\\fbox{\\texttt{${escapeLatex(src)}}}`;
   }
-  if (/[\\{}%#~^"]/.test(src)) {
+  if (/[\\{}%#$~^"]/.test(src)) {
     state.needsSpecialGraphicPath = true;
-    const path = src.replace(/[\\{}%#~^"]/g, '\\RevisePathChar{\\$&}');
+    const path = src.replace(/[\\{}%#$~^"]/g, '\\RevisePathChar{\\$&}');
     return `\\ReviseIncludeGraphics{${width ?? ''}}{${path}}`;
   }
   const options = width ? `[width=${width}]` : '';
@@ -161,11 +171,17 @@ function renderInlinesToLatex(nodes: InlineNode[], state: RenderState): string {
         case 'strikethrough':
           return `\\sout{${renderInlinesToLatex(node.children, state)}}`;
         case 'code':
-          return `\\texttt{${escapeLatex(node.value)}}`;
+          return `\\texttt{${escapeLatexCode(node.value)}}`;
         case 'mathInline':
-          return `$${node.tex}$`;
+          return node.tex.trim() ? `$${node.tex}$` : '';
         case 'link': {
           const text = renderInlinesToLatex(node.text, state);
+          // Strip URL controls for scheme detection, matching how readers normalize URLs.
+          const scheme = node.url.replace(/[\u0000-\u0020]/g, '');
+          if (/^(?:javascript|data|vbscript):/i.test(scheme)) {
+            state.warnings.add('An unsupported link scheme was omitted from the LaTeX export.');
+            return text;
+          }
           return `\\href{${escapeLatexUrl(node.url)}}{${text}}`;
         }
         case 'image':
@@ -184,7 +200,13 @@ function renderInlinesToLatex(nodes: InlineNode[], state: RenderState): string {
         }
         case 'ref': {
           const target = state.parsed.labels.get(node.label);
-          if (node.isEqRef || node.label.startsWith('eq:')) {
+          if (!target) state.warnings.add(`Reference "${node.label}" has no matching label.`);
+          if (target?.number === '') {
+            return target.kind === 'equation'
+              ? `\\hyperref[${node.label}]{${escapeLatex(formatLabelTarget(target))}}`
+              : `\\hyperlink{${node.label}}{${escapeLatex(formatLabelTarget(target))}}`;
+          }
+          if (node.isEqRef || target?.kind === 'equation' || node.label.startsWith('eq:')) {
             return `Eq.~\\eqref{${node.label}}`;
           }
           const prefix = target?.prefix ? `${target.prefix}~` : '';
@@ -245,30 +267,34 @@ function renderBlocksToLatex(blocks: BlockNode[], state: RenderState): string {
         break;
       }
 
-      case 'paragraph':
-        parts.push(renderInlinesToLatex(block.children, state));
+      case 'paragraph': {
+        const text = renderInlinesToLatex(block.children, state);
+        parts.push(block.label ? `\\hypertarget{${block.label}}{${text}}` : text);
         break;
+      }
 
       case 'mathBlock': {
-        const tex = block.tex.trim();
+        const tex = block.tex.trim() || '\\;';
         if (getDisplayMathEnvironment(tex)) {
           parts.push(tex);
         } else {
-          const body = tex.replace(/\\label\{[^}]*\}/g, '').trim();
           if (block.unnumbered && !block.label) {
-            parts.push('\\[\n  ' + body + '\n\\]');
+            parts.push('\\[\n  ' + tex + '\n\\]');
           } else {
             const env = block.unnumbered ? 'equation*' : 'equation';
-            const tag = block.unnumbered && !/\\tag\*?\s*\{/.test(body) ? '\\tag*{}' : '';
+            const tag = block.unnumbered && !/\\tag\*?\s*\{/.test(tex) ? '\\tag*{}' : '';
             const label = block.label ? tag + '\\label{' + block.label + '}\n  ' : '';
-            parts.push(`\\begin{${env}}\n  ${label}${body}\n\\end{${env}}`);
+            parts.push(`\\begin{${env}}\n  ${label}${tex}\n\\end{${env}}`);
           }
         }
         break;
       }
 
       case 'directive': {
-        const inner = renderBlocksToLatex(block.blocks, state);
+        const content = renderBlocksToLatex(block.blocks, state);
+        const inner = block.label && block.number === undefined
+          ? `\\hypertarget{${block.label}}{}${content}`
+          : content;
         if (
           block.kind === 'epistemic' ||
           block.kind === 'callout' ||
@@ -281,7 +307,7 @@ function renderBlocksToLatex(blocks: BlockNode[], state: RenderState): string {
           parts.push(`\\begin{abstract}\n${inner}\n\\end{abstract}`);
         } else {
           const optTitle = block.title ? `[${escapeOptionalArgument(block.title)}]` : '';
-          const label = block.label ? `\\label{${block.label}}\n` : '';
+          const label = block.label && block.number !== undefined ? `\\label{${block.label}}\n` : '';
           parts.push(`\\begin{${block.kind}}${optTitle}\n${label}${inner}\n\\end{${block.kind}}`);
         }
         break;
@@ -313,7 +339,7 @@ function renderBlocksToLatex(blocks: BlockNode[], state: RenderState): string {
           .join('\n    ');
         const cap = block.caption
           ? `  \\caption{${renderInlinesToLatex(block.caption, state)}}\n`
-          : '';
+          : '  \\refstepcounter{table}\n';
         const label = block.label ? `  \\label{${block.label}}\n` : '';
         parts.push(
           `\\begin{table}[t]
@@ -401,8 +427,9 @@ export function exportToLatex(
   const allTextForMacroScan = `${doc.metadata.abstract}\n${doc.body}`;
   const usedMacroDefs = detectUsedMathMacros(allTextForMacroScan);
   const theoremPreamble = buildTheoremPreamble(parsed.usedDirectives);
+  const listingNames = new Set(Array.from(doc.body.matchAll(/reviseListing\d*/g), ([name]) => name));
   let protectedListing = 'reviseListing';
-  while (doc.body.includes(protectedListing)) protectedListing += 'X';
+  for (let i = 2; listingNames.has(protectedListing); i++) protectedListing = 'reviseListing' + i;
   const state: RenderState = {
     parsed,
     warnings,
@@ -418,8 +445,12 @@ export function exportToLatex(
   const titleTex = titleBlock?.type === 'heading'
     ? renderInlinesToLatex(titleBlock.children, state)
     : escapeLatex(doc.metadata.title);
+  const authorsTex = doc.metadata.authors.length ? `\n  ${formatAuthors(doc.metadata.authors)}\n` : '';
   const abstractTex = renderInlinesToLatex(abstractNodes, state);
   const bodyTex = renderBlocksToLatex(parsed.blocks, state);
+  const titleAnchor = titleBlock?.type === 'heading'
+    ? `\\hypertarget{${titleBlock.label}}{}`
+    : '';
 
   const docClassOpts =
     options.columns === 2
@@ -479,6 +510,24 @@ export function exportToLatex(
       ? `\n% Convenience math macros\n${usedMacroDefs.join('\n')}\n`
       : '';
 
+  const byPrimary = new Map<string, string[]>();
+  for (const target of parsed.labels.values()) {
+    if (!target.aliasOf) continue;
+    if (!byPrimary.has(target.aliasOf)) byPrimary.set(target.aliasOf, []);
+    byPrimary.get(target.aliasOf)!.push(target.label);
+  }
+  const equationAliases = byPrimary.size ? [
+    '\\makeatletter',
+    '\\newcommand{\\ReviseLabelAliases}[2]{\\expandafter\\def\\csname reviseAliases:#1\\endcsname{#2}}',
+    '\\newcommand{\\ReviseLabelWithAliases}[1]{\\ReviseAlias{#1}\\csname reviseAliases:#1\\endcsname}',
+    // amsmath calls its saved label command once the equation's counter and anchor are set.
+    '\\AddToHook{begindocument/end}{\\let\\ReviseAlias\\ltx@label\\let\\ltx@label\\ReviseLabelWithAliases}',
+    '\\makeatother',
+    ...Array.from(byPrimary, ([primary, aliases]) =>
+      `\\ReviseLabelAliases{${primary}}{${aliases.map((label) => `\\ReviseAlias{${label}}`).join('')}}`,
+    ),
+    '',
+  ].join('\n') : '';
   const theoremBlock = theoremPreamble ? `\n% Theorem environments\n${theoremPreamble}\n` : '';
   const bibStyle = options.bibliographyStyle === 'numeric' ? 'unsrtnat' : 'plainnat';
   const bibBlock = hasBib ? `\n\\bibliographystyle{${bibStyle}}\n\\bibliography{references}\n` : '';
@@ -487,16 +536,14 @@ export function exportToLatex(
 \\documentclass${docClassOpts}{article}
 
 ${packages}
-${customMacroBlock}${theoremBlock}
+${customMacroBlock}${theoremBlock}${equationAliases}
 \\title{\\rule{\\linewidth}{2pt}\\\\[0.55em]\\textbf{${titleTex}}\\\\[0.35em]\\rule{\\linewidth}{0.6pt}}
-\\author{
-  ${formatAuthors(doc.metadata.authors)}
-}
+\\author{${authorsTex}}
 \\date{${escapeLatex(doc.metadata.date)}}
 
 \\begin{document}
 
-\\maketitle
+\\maketitle${titleAnchor}
 ${abstractTex ? `\n\\begin{abstract}\n${abstractTex}\n\\end{abstract}\n` : ''}
 ${bodyTex}
 ${bibBlock}

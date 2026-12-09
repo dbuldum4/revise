@@ -17,6 +17,7 @@ export function computeDocumentStats(body: string, abstract: string): DocumentSt
   let figureCount = 0;
   let tableCount = 0;
   let citationCount = 0;
+  const countedFootnotes = new Set<string>();
 
   function countInlines(nodes: InlineNode[]) {
     for (const node of nodes) {
@@ -24,12 +25,15 @@ export function computeDocumentStats(body: string, abstract: string): DocumentSt
       if (node.type === 'image') figureCount++;
       if ('children' in node) countInlines(node.children);
       if (node.type === 'link') countInlines(node.text);
+      if (node.type === 'footnoteRef' && !countedFootnotes.has(node.id)) {
+        countedFootnotes.add(node.id);
+      }
     }
   }
 
   function countBlocks(blocks: BlockNode[]) {
     for (const block of blocks) {
-      if (block.type === 'mathBlock') equationCount++;
+      if (block.type === 'mathBlock') equationCount += block.rowCount ?? 1;
       if (block.type === 'figure') {
         figureCount++;
         countInlines(block.caption);
@@ -51,7 +55,10 @@ export function computeDocumentStats(body: string, abstract: string): DocumentSt
     }
   }
   countBlocks(parsed.blocks);
-  for (const footnote of parsed.footnotes.values()) countInlines(footnote.children);
+  for (const id of countedFootnotes) {
+    const footnote = parsed.footnotes.get(id);
+    if (footnote) countInlines(footnote.children);
+  }
 
   const cleaned = stripFencedCode(combined.replace(/\r\n/g, '\n'))
     .replace(/\$\$[\s\S]*?\$\$/g, ' EQUATION ')
