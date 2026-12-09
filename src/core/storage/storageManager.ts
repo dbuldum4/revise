@@ -10,7 +10,7 @@ import { computeDocumentStats } from '../utils/textStats';
 import { exportVaultZip, parseVaultBackup } from './backupVault';
 import { diskFolderSync } from './fileSystemSync';
 import { idbStore, isIndexedDbAvailable } from './indexedDb';
-import { isOpfsAvailable, opfsStore, quickHash } from './opfs';
+import { isOpfsAvailable, normalizeDocumentTimes, opfsStore, quickHash, revisionTime } from './opfs';
 import { isLocalStorageAvailable, recoveryMirror } from './recoveryMirror';
 
 export const DEFAULT_PREFERENCES: AppPreferences = {
@@ -34,6 +34,8 @@ interface DocumentLayers {
   idb: Map<string, PaperDocument>;
   opfs: Map<string, PaperDocument>;
   wal: PaperDocument[];
+  deleted: Set<string>;
+  idbReadable: boolean;
 }
 
 class LocalStorageManager {
@@ -70,6 +72,7 @@ class LocalStorageManager {
   private healthListeners = new Set<(h: StorageHealth) => void>();
   private pendingOperation: Promise<unknown> = Promise.resolve();
   private corruptOpfsRecords = new Set<string>();
+  private failedLayers = new Set<'indexedDb' | 'opfs' | 'recoveryMirror'>();
 
   subscribeHealth(listener: (h: StorageHealth) => void): () => void {
     this.healthListeners.add(listener);
@@ -89,11 +92,15 @@ class LocalStorageManager {
   // Folder names and boot recovery are shared by every document. Use the same queue for
   // all mutations, and take the origin-wide lock when multiple tabs can access the vault.
   private withStorageLock<T>(operation: () => Promise<T>): Promise<T> {
-    const run = this.pendingOperation.then(async () =>
-      typeof navigator !== 'undefined' && navigator.locks
-        ? navigator.locks.request('revise-local-vault', operation)
-        : operation(),
-    );
+    const run = this.pendingOperation.then(async () => {
+      const execute = () => {
+        this.failedLayers.clear();
+        return operation();
+      };
+      return typeof navigator !== 'undefined' && navigator.locks
+        ? navigator.locks.request('revise-local-vault', execute)
+        : execute();
+    });
     this.pendingOperation = run.catch(() => {});
     return run;
   }
@@ -106,7 +113,7 @@ class LocalStorageManager {
       const layers = await this.readDocumentLayers();
       const { idb, wal, documents } = layers;
       const recoveredFromWal = wal.some((doc) =>
-        documents.get(doc.id) === doc && (idb.get(doc.id)?.updatedAt ?? -Infinity) < doc.updatedAt);
+        documents.get(doc.id) === doc && !sameDocument(idb.get(doc.id), doc));
       await this.healLayers(layers);
 
       const walPrefs = recoveryMirror.readPreferences();
@@ -130,7 +137,8 @@ class LocalStorageManager {
       }
 
       if (!documents.size) {
-        const starters = createStarterDocuments();
+        const starters = createStarterDocuments().filter((doc) =>
+          !layers.deleted.has(doc.id) && !recoveryMirror.isDeleted(doc.id));
         for (const doc of starters) {
           documents.set(doc.id, doc);
           await this.healDocument(doc);
@@ -156,41 +164,52 @@ class LocalStorageManager {
   }
 
   mirrorSync(doc: PaperDocument): void {
-    if (recoveryMirror.writeDocumentSync(doc)) {
+    this.writeRecovery(doc);
+  }
+
+  private writeRecovery(doc: PaperDocument): boolean {
+    if (recoveryMirror.isDeleted(doc.id) || (recoveryMirror.readDocument(doc.id)?.updatedAt ?? -Infinity) > doc.updatedAt) {
+      return false;
+    }
+    const saved = recoveryMirror.writeDocumentSync(doc);
+    if (saved && !this.failedLayers.has('recoveryMirror')) {
       this.health.recoveryMirror = {
         available: true,
         status: 'ok',
         lastSavedAt: Date.now(),
         detail: 'Write-ahead crash journal up to date',
       };
-    } else if (this.health.recoveryMirror.available || typeof localStorage !== 'undefined') {
-      const changed = this.health.recoveryMirror.status !== 'degraded';
-      this.health.recoveryMirror = {
-        ...this.health.recoveryMirror,
-        available: true,
-        status: 'degraded',
-        detail: 'Could not update the write-ahead crash journal',
-      };
-      if (changed) this.emitHealth();
+    } else if (!saved && (this.health.recoveryMirror.available || typeof localStorage !== 'undefined')) {
+      this.recoveryFailed('Could not update the write-ahead crash journal');
     }
+    return saved;
+  }
+
+  private recoveryFailed(detail: string) {
+    this.failedLayers.add('recoveryMirror');
+    const changed = this.health.recoveryMirror.status !== 'degraded';
+    this.health.recoveryMirror = { available: true, status: 'degraded', detail };
+    if (changed) this.emitHealth();
   }
 
   saveDocument(
-    doc: PaperDocument,
+    incoming: PaperDocument,
     options: { createAutoSnapshot?: boolean; autoSnapshotMinutes?: number } = {},
   ): Promise<void> {
     return this.withStorageLock(async () => {
+      const doc = normalizeDocumentTimes(incoming);
       const idb = await this.readIdb(() => idbStore.getDocument(doc.id), undefined);
+      const deleted = await this.readIdb(() => idbStore.listDeletedDocumentIds(), []);
+      if (deleted.includes(doc.id) || (!idb && recoveryMirror.isDeleted(doc.id))) return;
       const opfs = await this.readOpfsDocument(doc.id);
       const wal = recoveryMirror.readDocument(doc.id);
       const previous = latestDocument(idb, opfs);
       const latest = latestDocument(previous, wal);
       if (latest && latest.updatedAt > doc.updatedAt) return;
 
+      const layers = diskFolderSync.getState().connected ? await this.readDocumentLayers() : undefined;
       await this.healDocument(doc, idb, opfs);
-      if (diskFolderSync.getState().connected) {
-        await this.syncDocumentToDisk(doc, [], previous);
-      }
+      if (layers) await this.syncDocumentToDisk(doc, [], previous, layers);
 
       if (options.createAutoSnapshot !== false && isIndexedDbAvailable()) {
         const intervalMs = (options.autoSnapshotMinutes ?? 5) * 60_000;
@@ -207,13 +226,13 @@ class LocalStorageManager {
 
   deleteDocument(doc: PaperDocument): Promise<void> {
     return this.withStorageLock(async () => {
-      const idb = await this.readIdb(() => idbStore.getDocument(doc.id), undefined);
-      const opfs = await this.readOpfsDocument(doc.id);
-      const latest = latestDocument(idb, opfs, recoveryMirror.readDocument(doc.id), doc) ?? doc;
+      const layers = await this.readDocumentLayers();
+      const latest = layers.documents.get(doc.id) ?? doc;
       if (diskFolderSync.getState().connected) {
         const allAssets = isIndexedDbAvailable() ? await idbStore.listAssets() : [];
         try {
-          await diskFolderSync.deleteDocumentFromDisk(latest);
+          const folder = await diskFolderSync.readFolder(this.diskIdentityCandidates(layers, latest));
+          await diskFolderSync.deleteDocumentFromDisk(latest, folder);
           for (const filename of new Set(allAssets.filter((asset) => asset.documentId === doc.id)
             .map((asset) => asset.filename))) {
             if (!allAssets.some((asset) => asset.documentId !== doc.id && asset.filename === filename)) {
@@ -225,9 +244,19 @@ class LocalStorageManager {
           throw error;
         }
       }
-      if (isOpfsAvailable()) await opfsStore.deleteDocument(latest);
-      if (isIndexedDbAvailable()) await idbStore.deleteDocument(doc.id);
-      recoveryMirror.deleteDocumentSync(doc.id);
+      const hasIdb = isIndexedDbAvailable();
+      if (hasIdb) await this.writeIdb(() => idbStore.deleteDocument(doc.id), 'Could not delete the paper from IndexedDB');
+      if (!recoveryMirror.deleteDocumentSync(doc.id)) {
+        this.recoveryFailed('Could not record the deletion in the crash journal');
+        if (!hasIdb) throw new Error('Could not record the paper deletion');
+      }
+      if (isOpfsAvailable()) {
+        try {
+          await opfsStore.deleteDocument(latest);
+        } catch {
+          this.setOpfsHealth('Could not remove the deleted paper from OPFS');
+        }
+      }
       this.lastSnapshots.delete(doc.id);
       await this.refreshQuotaAndCounts();
     });
@@ -250,17 +279,7 @@ class LocalStorageManager {
     label: string,
     reason: DocumentSnapshot['reason'],
   ): Promise<DocumentSnapshot> {
-    const snapshot: DocumentSnapshot = {
-      id: `snap-${Date.now()}-${crypto.randomUUID()}`,
-      documentId: doc.id,
-      label,
-      reason,
-      timestamp: Date.now(),
-      metadata: structuredClone(doc.metadata),
-      body: doc.body,
-      bibtex: doc.bibtex,
-      wordCount: computeDocumentStats(doc.body, doc.metadata.abstract).words,
-    };
+    const snapshot = makeSnapshot(doc, label, reason);
     await this.writeIdb(() => idbStore.putSnapshot(snapshot), 'Could not save the snapshot');
     this.rememberSnapshot(snapshot);
     if (reason === 'auto') {
@@ -273,10 +292,11 @@ class LocalStorageManager {
   }
 
   private rememberSnapshot(snapshot: DocumentSnapshot) {
+    const timestamp = revisionTime(snapshot.timestamp);
     const previous = this.lastSnapshots.get(snapshot.documentId);
-    if (!previous || snapshot.timestamp >= previous.timestamp) {
+    if (!previous || timestamp >= previous.timestamp) {
       this.lastSnapshots.set(snapshot.documentId, {
-        timestamp: snapshot.timestamp,
+        timestamp,
         hash: documentHash(snapshot),
       });
     }
@@ -298,7 +318,7 @@ class LocalStorageManager {
 
   saveAsset(asset: LocalAsset): Promise<void> {
     return this.withStorageLock(async () => {
-      await this.writeIdb(() => this.persistAsset(asset), 'Could not save the figure');
+      await this.writeIdb(() => idbStore.replaceAsset(asset), 'Could not save the figure');
       if (diskFolderSync.getState().connected) {
         try {
           await diskFolderSync.writeAsset(asset);
@@ -307,16 +327,6 @@ class LocalStorageManager {
         }
       }
     });
-  }
-
-  private async persistAsset(asset: LocalAsset) {
-    const existing = await idbStore.listAssets(asset.documentId);
-    await idbStore.putAsset(asset);
-    for (const other of existing) {
-      if (other.id !== asset.id && other.filename === asset.filename) {
-        await idbStore.deleteAsset(other.id);
-      }
-    }
   }
 
   deleteAsset(id: string): Promise<void> {
@@ -337,16 +347,20 @@ class LocalStorageManager {
     });
   }
 
-  async savePreferences(prefs: AppPreferences): Promise<void> {
+  savePreferences(prefs: AppPreferences): Promise<void> {
     const stamped: AppPreferences = { ...prefs, updatedAt: Date.now() };
     recoveryMirror.writePreferences(stamped);
-    if (isIndexedDbAvailable()) {
-      try {
-        await idbStore.setPreferences(stamped);
-      } catch {
-        // The crash journal also stores preferences.
+    return this.withStorageLock(async () => {
+      if (isIndexedDbAvailable()) {
+        const journal = recoveryMirror.readPreferences();
+        const latest = journal && revisionTime(journal.updatedAt ?? 0) >= revisionTime(stamped.updatedAt ?? 0)
+          ? journal : stamped;
+        const stored = await this.readIdb(() => idbStore.getPreferences(), undefined);
+        if (revisionTime(latest.updatedAt ?? 0) >= revisionTime(stored?.updatedAt ?? 0)) {
+          await this.writeIdb(() => idbStore.setPreferences(latest), 'Could not save preferences').catch(() => {});
+        }
       }
-    }
+    });
   }
 
   async connectDiskFolder(currentDocs: PaperDocument[]): Promise<{
@@ -364,7 +378,8 @@ class LocalStorageManager {
 
       const layers = await this.readDocumentLayers();
       const { documents } = layers;
-      mergeDocuments(documents, currentDocs);
+      mergeDocuments(documents, currentDocs.filter((doc) =>
+        !layers.deleted.has(doc.id) && (layers.idb.has(doc.id) || !recoveryMirror.isDeleted(doc.id))));
       await this.healLayers(layers);
       const assets = await this.readIdb(() => idbStore.listAssets(), []);
       const importedDocs = await this.reconcileDiskFolder(layers, assets);
@@ -406,11 +421,14 @@ class LocalStorageManager {
 
   async exportFullVaultBackup(): Promise<{ bytes: Uint8Array; filename: string }> {
     const vault = await this.withStorageLock(async () => {
-      const { documents } = await this.readDocumentLayers();
-      const snapshots = await this.readIdb(() => idbStore.listSnapshots(), []);
-      const assets = await this.readIdb(() => idbStore.listAssets(), []);
+      const { documents } = await this.readDocumentLayers(true);
+      const snapshots = await this.readIdb(() => idbStore.listSnapshots(), undefined);
+      const assets = await this.readIdb(() => idbStore.listAssets(), undefined);
+      if (isIndexedDbAvailable() && (!snapshots || !assets)) {
+        throw new Error('Could not export the full vault because IndexedDB history or figures could not be read');
+      }
       this.emitHealth();
-      return { documents: sortDocuments(documents), snapshots, assets };
+      return { documents: sortDocuments(documents), snapshots: snapshots ?? [], assets: assets ?? [] };
     });
     return exportVaultZip(vault);
   }
@@ -418,42 +436,44 @@ class LocalStorageManager {
   async importFullVaultBackup(bytes: Uint8Array | string): Promise<PaperDocument[]> {
     const archive = await parseVaultBackup(bytes);
     return this.withStorageLock(async () => {
-      const { documents, idb, opfs } = await this.readDocumentLayers();
-      // Commit every required safety snapshot before replacing any document.
-      const imported: PaperDocument[] = [];
-      for (const doc of archive.documents) {
-        const existing = documents.get(doc.id);
-        if (existing) await this.createSnapshotLocked(existing, 'Before vault import', 'pre-import');
-        imported.push(existing ? {
-          ...doc,
-          updatedAt: Math.max(Date.now(), existing.updatedAt + 1, doc.updatedAt),
-        } : doc);
+      const layers = await this.readDocumentLayers();
+      if (!layers.idbReadable) {
+        throw new Error('Could not restore the vault because IndexedDB could not be read');
       }
-
-      for (const snapshot of archive.snapshots) {
-        await this.writeIdb(() => idbStore.putSnapshot(snapshot), 'Could not restore a snapshot');
-      }
-      for (const asset of archive.assets) {
-        await this.writeIdb(() => this.persistAsset(asset), 'Could not restore a figure');
+      const { documents, opfs } = layers;
+      const safetySnapshots: DocumentSnapshot[] = [];
+      const stamped = Date.now();
+      const imported = archive.documents.map((doc) => {
+        const persisted = documents.get(doc.id);
+        const current = persisted && latestDocument(recoveryMirror.readDocument(doc.id), persisted);
+        if (current) safetySnapshots.push(makeSnapshot(current, 'Before vault import', 'pre-import'));
+        return { ...doc, updatedAt: stamped };
+      });
+      // Only IndexedDB can commit the whole archive and its safety snapshots together.
+      await this.writeIdb(() => idbStore.restoreVault(imported, [...archive.snapshots, ...safetySnapshots], archive.assets),
+        'Could not restore the vault and its safety snapshots');
+      for (const snapshot of safetySnapshots) this.rememberSnapshot(snapshot);
+      for (const doc of imported) {
+        recoveryMirror.clearDeletion(doc.id);
+        await this.healDocument(doc, doc, opfs.get(doc.id));
       }
       for (const doc of imported) {
-        if (!await this.healDocument(doc, idb.get(doc.id), opfs.get(doc.id))) {
-          throw new Error(`Could not store restored document "${doc.metadata.title}"`);
-        }
-        if (diskFolderSync.getState().connected) {
-          const assets = await this.readIdb(() => idbStore.listAssets(doc.id), []);
-          await this.syncDocumentToDisk(doc, assets, documents.get(doc.id));
-        }
+        const previous = documents.get(doc.id);
         documents.set(doc.id, doc);
+        if (diskFolderSync.getState().connected) {
+          await this.syncDocumentToDisk(doc, archive.assets, previous, layers);
+        }
       }
       await this.refreshQuotaAndCounts(documents.size);
       return imported;
     });
   }
 
-  private async readDocumentLayers(): Promise<DocumentLayers> {
+  private async readDocumentLayers(requireComplete = false): Promise<DocumentLayers> {
     const stored = await this.readIdb(() => idbStore.listDocuments(), undefined);
-    if (stored) {
+    const deletedIds = await this.readIdb(() => idbStore.listDeletedDocumentIds(), undefined);
+    const idbReadable = Boolean(stored && deletedIds);
+    if (idbReadable && stored && !this.failedLayers.has('indexedDb')) {
       this.health.indexedDb = {
         available: true,
         status: 'ok',
@@ -461,22 +481,36 @@ class LocalStorageManager {
       };
     }
     const idb = new Map(stored?.map((doc) => [doc.id, doc]));
+    const deleted = new Set(deletedIds);
     const opfs = new Map<string, PaperDocument>();
+    let opfsReadable = true;
     if (isOpfsAvailable()) {
       try {
         const corrupt = new Set<string>();
         for (const doc of await opfsStore.recoverAllDocuments((name) => corrupt.add(name))) opfs.set(doc.id, doc);
         this.corruptOpfsRecords = corrupt;
+        opfsReadable = corrupt.size === 0;
         this.setOpfsHealth();
       } catch {
+        opfsReadable = false;
         this.setOpfsHealth('Could not read the OPFS mirror');
       }
     }
-    const wal = recoveryMirror.readAllDocuments();
-    const documents = new Map(idb);
+    let walReadable = true;
+    const wal = typeof localStorage === 'undefined' ? [] : recoveryMirror.readAllDocuments(() => { walReadable = false; });
+    if (!walReadable) this.recoveryFailed('Some crash journal entries could not be read');
+    if (requireComplete && ((isIndexedDbAvailable() && !idbReadable) || !opfsReadable || !walReadable)) {
+      this.emitHealth();
+      throw new Error('Could not export the full vault because a local storage layer could not be read');
+    }
+    const documents = new Map<string, PaperDocument>();
+    mergeDocuments(documents, idb.values());
     mergeDocuments(documents, opfs.values());
-    mergeDocuments(documents, wal);
-    return { idb, opfs, wal, documents };
+    mergeDocuments(documents, wal, true);
+    for (const id of documents.keys()) {
+      if (deleted.has(id) || (!idb.has(id) && recoveryMirror.isDeleted(id))) documents.delete(id);
+    }
+    return { idb, opfs, wal, documents, deleted, idbReadable };
   }
 
   private async healLayers({ documents, idb, opfs }: DocumentLayers) {
@@ -486,8 +520,7 @@ class LocalStorageManager {
   }
 
   private async healDocument(doc: PaperDocument, idb?: PaperDocument, opfs?: PaperDocument): Promise<boolean> {
-    this.mirrorSync(doc);
-    let saved = this.health.recoveryMirror.status === 'ok';
+    let saved = this.writeRecovery(doc);
     if (isIndexedDbAvailable()) {
       try {
         if (!sameDocument(idb, doc)) {
@@ -523,6 +556,8 @@ class LocalStorageManager {
   }
 
   private setOpfsHealth(error?: string) {
+    if (error) this.failedLayers.add('opfs');
+    else if (this.failedLayers.has('opfs')) return;
     const corrupt = this.corruptOpfsRecords.size;
     this.health.opfs = {
       available: true,
@@ -545,12 +580,14 @@ class LocalStorageManager {
     try {
       if (!isIndexedDbAvailable()) throw new Error('IndexedDB is unavailable');
       await write();
-      this.health.indexedDb = {
-        available: true,
-        status: 'ok',
-        lastSavedAt: Date.now(),
-        detail: 'Saved to the local IndexedDB vault',
-      };
+      if (!this.failedLayers.has('indexedDb')) {
+        this.health.indexedDb = {
+          available: true,
+          status: 'ok',
+          lastSavedAt: Date.now(),
+          detail: 'Saved to the local IndexedDB vault',
+        };
+      }
     } catch (cause) {
       this.idbFailed(errorMessage);
       throw new Error(errorMessage, { cause });
@@ -558,17 +595,26 @@ class LocalStorageManager {
   }
 
   private idbFailed(detail: string) {
+    this.failedLayers.add('indexedDb');
     const available = isIndexedDbAvailable();
     this.health.indexedDb = { available, status: available ? 'degraded' : 'unavailable', detail };
     this.emitHealth();
   }
 
-  private async reconcileDiskFolder({ documents, idb, opfs }: DocumentLayers, assets: LocalAsset[]) {
+  private diskIdentityCandidates(layers: DocumentLayers, ...extra: Array<PaperDocument | undefined>) {
+    return [...layers.idb.values(), ...layers.opfs.values(), ...layers.documents.values(),
+      ...extra.filter((doc): doc is PaperDocument => doc !== undefined)];
+  }
+
+  private async reconcileDiskFolder(layers: DocumentLayers, assets: LocalAsset[]) {
+    const { documents, idb, opfs, deleted } = layers;
     const imported: PaperDocument[] = [];
     try {
-      const folder = await diskFolderSync.readFolder([...idb.values(), ...opfs.values(), ...documents.values()], true);
+      const folder = await diskFolderSync.readFolder(this.diskIdentityCandidates(layers), true, true);
+      let hadErrors = folder.unreadable.size > 0;
       const diskById = new Map<string, (typeof folder.records)[number]>();
       for (const record of folder.records) {
+        if (deleted.has(record.doc.id) || (!idb.has(record.doc.id) && recoveryMirror.isDeleted(record.doc.id))) continue;
         const previous = diskById.get(record.doc.id);
         if (!previous || record.doc.updatedAt > previous.doc.updatedAt) diskById.set(record.doc.id, record);
       }
@@ -577,19 +623,31 @@ class LocalStorageManager {
         if (local) documents.set(doc.id, local);
         if (!local || (doc.updatedAt > local.updatedAt && !matches(local))) {
           const next = local ? { ...doc, createdAt: local.createdAt } : doc;
+          if (local) {
+            try {
+              await this.createSnapshotLocked(local, 'Before folder sync', 'pre-import');
+            } catch {
+              hadErrors = true;
+              continue;
+            }
+          }
           if (await this.healDocument(next, idb.get(next.id), opfs.get(next.id))) {
             documents.set(next.id, next);
             imported.push(next);
+          } else {
+            hadErrors = true;
           }
         }
       }
 
-      let hadErrors = folder.unreadable.size > 0;
       for (const doc of documents.values()) {
         const disk = diskById.get(doc.id);
         if (!disk || doc.updatedAt > disk.doc.updatedAt) {
           try {
-            await diskFolderSync.writeDocumentToDisk(doc, [], folder);
+            if (disk?.matchedByLegacyTitle && !disk.matches(doc)) {
+              await this.createSnapshotLocked(disk.doc, 'Disk version before folder sync', 'pre-import');
+            }
+            if (!await diskFolderSync.writeDocumentToDisk(doc, [], folder)) hadErrors = true;
           } catch {
             hadErrors = true;
           }
@@ -609,23 +667,22 @@ class LocalStorageManager {
     assets: LocalAsset[],
   ): Promise<boolean> {
     let ok = true;
-    const disk = new Map(files.map((file) => [file.relativePath, file]));
+    const boundedFiles = files.map((file) => ({ ...file, updatedAt: revisionTime(Math.floor(file.updatedAt)) }));
+    const disk = new Map(boundedFiles.map((file) => [file.relativePath, file]));
     const newest = new Map<string, LocalAsset>();
     for (const asset of assets) {
       const current = newest.get(asset.filename);
-      if (!current || current.createdAt < asset.createdAt) newest.set(asset.filename, asset);
+      if (!current || revisionTime(current.createdAt) < revisionTime(asset.createdAt)) newest.set(asset.filename, asset);
     }
-    for (const file of files) {
+    for (const file of boundedFiles) {
       if (file.unreadable) {
         ok = false;
         continue;
       }
-      const newestLocal = newest.get(file.relativePath);
-      if (newestLocal && newestLocal.createdAt > file.updatedAt) continue;
       for (const doc of documents.values()) {
         const local = assets.find((a) => a.documentId === doc.id && a.filename === file.relativePath);
         if (!local && !doc.body.includes(file.relativePath)) continue;
-        if (local?.dataUrl.split(',')[1] === file.content || (local && local.createdAt >= file.updatedAt)) continue;
+        if (local?.dataUrl.split(',')[1] === file.content || (local && revisionTime(local.createdAt) >= file.updatedAt)) continue;
         const mimeType = local?.mimeType ?? figureMimeType(file.relativePath);
         const asset: LocalAsset = {
           id: local?.id ?? `asset-${crypto.randomUUID()}`,
@@ -637,7 +694,7 @@ class LocalStorageManager {
           createdAt: file.updatedAt,
         };
         try {
-          await this.writeIdb(() => this.persistAsset(asset), 'Could not import a figure');
+          await this.writeIdb(() => idbStore.replaceAsset(asset), 'Could not import a figure');
           if (local) assets.splice(assets.indexOf(local), 1, asset);
           else assets.push(asset);
         } catch {
@@ -647,7 +704,7 @@ class LocalStorageManager {
     }
     for (const asset of newest.values()) {
       const file = disk.get(asset.filename);
-      if (file && (file.unreadable || file.updatedAt >= asset.createdAt)) continue;
+      if (file && (file.unreadable || file.updatedAt >= revisionTime(asset.createdAt))) continue;
       try {
         await diskFolderSync.writeAsset(asset);
       } catch {
@@ -657,11 +714,15 @@ class LocalStorageManager {
     return ok;
   }
 
-  private async syncDocumentToDisk(doc: PaperDocument, assets: LocalAsset[], previous?: PaperDocument) {
+  private async syncDocumentToDisk(
+    doc: PaperDocument, assets: LocalAsset[], previous?: PaperDocument, layers?: DocumentLayers,
+  ) {
     try {
-      if (await diskFolderSync.writeDocumentToDisk(doc, assets, undefined, previous)) {
-        this.updateDiskHealth(diskFolderSync.getState());
+      const folder = await diskFolderSync.readFolder(this.diskIdentityCandidates(layers ?? await this.readDocumentLayers(), doc, previous));
+      if (await diskFolderSync.writeDocumentToDisk(doc, assets, folder, previous)) {
         this.health.diskFolder.lastSavedAt = Date.now();
+      } else {
+        this.diskFailed(`A newer disk revision of "${doc.metadata.title}" was left in the connected folder`);
       }
     } catch {
       this.diskFailed('Could not write to the connected folder');
@@ -723,9 +784,11 @@ class LocalStorageManager {
 
 export const storageManager = new LocalStorageManager();
 
-function mergeDocuments(target: Map<string, PaperDocument>, source: Iterable<PaperDocument>) {
-  for (const doc of source) {
-    if (doc.updatedAt > (target.get(doc.id)?.updatedAt ?? -Infinity)) target.set(doc.id, doc);
+function mergeDocuments(target: Map<string, PaperDocument>, source: Iterable<PaperDocument>, preferTies = false) {
+  for (const candidate of source) {
+    const doc = normalizeDocumentTimes(candidate);
+    const previous = target.get(doc.id)?.updatedAt ?? -Infinity;
+    if (doc.updatedAt > previous || (preferTies && doc.updatedAt === previous)) target.set(doc.id, doc);
   }
 }
 
@@ -734,13 +797,33 @@ function sortDocuments(documents: Map<string, PaperDocument>): PaperDocument[] {
 }
 
 function latestDocument(...docs: Array<PaperDocument | undefined>): PaperDocument | undefined {
-  return docs.reduce<PaperDocument | undefined>((latest, doc) =>
-    doc && (!latest || doc.updatedAt > latest.updatedAt) ? doc : latest, undefined);
+  let latest: PaperDocument | undefined;
+  for (const candidate of docs) {
+    if (!candidate) continue;
+    const doc = normalizeDocumentTimes(candidate);
+    if (!latest || doc.updatedAt > latest.updatedAt) latest = doc;
+  }
+  return latest;
 }
 
 function sameDocument(current: PaperDocument | undefined, doc: PaperDocument): boolean {
   return current !== undefined && current.updatedAt === doc.updatedAt && current.slug === doc.slug &&
-    documentHash(current) === documentHash(doc);
+    current.createdAt === doc.createdAt && documentHash(current) === documentHash(doc);
+}
+
+function makeSnapshot(doc: PaperDocument, label: string, reason: DocumentSnapshot['reason']): DocumentSnapshot {
+  const timestamp = Date.now();
+  return {
+    id: `snap-${timestamp}-${crypto.randomUUID()}`,
+    documentId: doc.id,
+    label,
+    reason,
+    timestamp,
+    metadata: structuredClone(doc.metadata),
+    body: doc.body,
+    bibtex: doc.bibtex,
+    wordCount: computeDocumentStats(doc.body, doc.metadata.abstract).words,
+  };
 }
 
 function documentHash(doc: Pick<PaperDocument, 'metadata' | 'body' | 'bibtex'>): string {

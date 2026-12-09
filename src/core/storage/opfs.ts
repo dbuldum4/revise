@@ -231,3 +231,15 @@ export function isPaperDocument(value: unknown): value is PaperDocument {
     isPaperMetadata(value.metadata) && typeof value.body === 'string' && typeof value.bibtex === 'string' &&
     Number.isFinite(value.createdAt) && Number.isFinite(value.updatedAt);
 }
+
+// Future dates cannot be used as revision clocks. Treat them as unknown so a
+// subsequent local edit always sorts ahead of a record from a skewed clock.
+export function revisionTime(value: number, now = Date.now()): number {
+  return Number.isFinite(value) && value >= 0 && value <= now ? value : 0;
+}
+
+export function normalizeDocumentTimes(doc: PaperDocument): PaperDocument {
+  const updatedAt = revisionTime(doc.updatedAt);
+  const createdAt = revisionTime(doc.createdAt);
+  return updatedAt === doc.updatedAt && createdAt === doc.createdAt ? doc : { ...doc, updatedAt, createdAt };
+}

@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createStarterDocuments } from '../src/core/samples/starterPapers';
 
 const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
@@ -53,6 +54,51 @@ describe('IndexedDB transaction lifecycle', () => {
     await tick();
     request.onsuccess?.call(request as IDBRequest, {} as Event);
     transaction.onabort?.call(transaction as IDBTransaction, {} as Event);
+    await rejected;
+  });
+
+  it('stages archive documents, snapshots, asset replacement, and tombstone changes in one transaction', async () => {
+    const [doc] = createStarterDocuments();
+    const openRequest: Partial<IDBOpenDBRequest> = {};
+    const assetRequest: Partial<IDBRequest> = {};
+    const metaRequest: Partial<IDBRequest> = {};
+    const tx: Partial<IDBTransaction> = {};
+    const asset = {
+      id: 'new', documentId: doc.id, filename: 'figures/example.png', mimeType: 'image/png',
+      sizeBytes: 1, dataUrl: 'data:image/png;base64,AA==', createdAt: 1,
+    };
+    const snapshot = {
+      id: 'snapshot', documentId: doc.id, label: 'Before import', reason: 'pre-import' as const,
+      metadata: doc.metadata, body: doc.body, bibtex: doc.bibtex, timestamp: 1, wordCount: 0,
+    };
+    const stores = {
+      documents: { put: vi.fn() },
+      snapshots: { put: vi.fn() },
+      assets: { put: vi.fn(), delete: vi.fn(), index: () => ({ getAll: () => assetRequest }) },
+      meta: { put: vi.fn(), get: () => metaRequest },
+    };
+    Object.defineProperty(tx, 'objectStore', { value: (name: keyof typeof stores) => stores[name] });
+    const transaction = vi.fn(() => tx);
+    Object.defineProperty(openRequest, 'result', { value: { transaction } });
+    Object.defineProperty(assetRequest, 'result', { value: [{ ...asset, id: 'old' }] });
+    Object.defineProperty(metaRequest, 'result', { value: { value: [doc.id, 'other'] } });
+    vi.stubGlobal('indexedDB', { open: () => openRequest });
+    vi.stubGlobal('IDBKeyRange', { only: vi.fn() });
+    const { idbStore } = await import('../src/core/storage/indexedDb');
+    const restore = idbStore.restoreVault([doc], [snapshot], [asset]);
+    const rejected = expect(restore).rejects.toThrow('IndexedDB transaction failed');
+    openRequest.onsuccess?.call(openRequest as IDBOpenDBRequest, {} as Event);
+    await tick();
+
+    assetRequest.onsuccess?.call(assetRequest as IDBRequest, {} as Event);
+    metaRequest.onsuccess?.call(metaRequest as IDBRequest, {} as Event);
+    expect(transaction).toHaveBeenCalledExactlyOnceWith(['documents', 'snapshots', 'assets', 'meta'], 'readwrite');
+    expect(stores.documents.put).toHaveBeenCalledWith(doc);
+    expect(stores.snapshots.put).toHaveBeenCalledWith(snapshot);
+    expect(stores.assets.delete).toHaveBeenCalledWith('old');
+    expect(stores.assets.put).toHaveBeenCalledWith(asset);
+    expect(stores.meta.put).toHaveBeenCalledWith({ key: 'deleted-document-ids', value: ['other'] });
+    tx.onabort?.call(tx as IDBTransaction, {} as Event);
     await rejected;
   });
 });

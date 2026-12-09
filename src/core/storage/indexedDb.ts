@@ -7,6 +7,7 @@ import type {
 
 const DB_NAME = 'revise-local-vault-v1';
 const DB_VERSION = 1;
+const DELETED_DOCUMENTS_KEY = 'deleted-document-ids';
 
 const STORES = {
   documents: 'documents',
@@ -127,8 +128,9 @@ export const idbStore = {
   },
 
   async deleteDocument(id: string): Promise<void> {
-    await transaction([STORES.documents, STORES.snapshots, STORES.assets], 'readwrite', (tx) => {
+    await transaction([STORES.documents, STORES.snapshots, STORES.assets, STORES.meta], 'readwrite', (tx) => {
       tx.objectStore(STORES.documents).delete(id);
+      updateDeletedDocuments(tx, (ids) => ids.add(id));
       for (const name of [STORES.snapshots, STORES.assets]) {
         const store = tx.objectStore(name);
         const request = store.index('byDocument').getAllKeys(IDBKeyRange.only(id));
@@ -136,6 +138,23 @@ export const idbStore = {
           for (const key of request.result) store.delete(key);
         };
       }
+    });
+  },
+
+  async listDeletedDocumentIds(): Promise<string[]> {
+    return await this.getMeta<string[]>(DELETED_DOCUMENTS_KEY) ?? [];
+  },
+
+  async restoreVault(documents: PaperDocument[], snapshots: DocumentSnapshot[], assets: LocalAsset[]): Promise<void> {
+    await transaction([STORES.documents, STORES.snapshots, STORES.assets, STORES.meta], 'readwrite', (tx) => {
+      const papers = tx.objectStore(STORES.documents);
+      const versions = tx.objectStore(STORES.snapshots);
+      for (const doc of documents) papers.put(doc);
+      for (const snapshot of snapshots) versions.put(snapshot);
+      replaceAssets(tx.objectStore(STORES.assets), assets);
+      updateDeletedDocuments(tx, (ids) => {
+        for (const doc of documents) ids.delete(doc.id);
+      });
     });
   },
 
@@ -162,6 +181,10 @@ export const idbStore = {
 
   async putAsset(asset: LocalAsset): Promise<void> {
     await txRequest(STORES.assets, 'readwrite', (s) => s.put(asset));
+  },
+
+  async replaceAsset(asset: LocalAsset): Promise<void> {
+    await transaction(STORES.assets, 'readwrite', (tx) => replaceAssets(tx.objectStore(STORES.assets), [asset]));
   },
 
   async deleteAsset(id: string): Promise<void> {
@@ -193,3 +216,33 @@ export const idbStore = {
     await this.setMeta('preferences', prefs);
   },
 };
+
+function updateDeletedDocuments(tx: IDBTransaction, update: (ids: Set<string>) => void) {
+  const meta = tx.objectStore(STORES.meta);
+  const request = meta.get(DELETED_DOCUMENTS_KEY);
+  request.onsuccess = () => {
+    const ids = new Set<string>(request.result?.value);
+    update(ids);
+    meta.put({ key: DELETED_DOCUMENTS_KEY, value: [...ids] });
+  };
+}
+
+function replaceAssets(store: IDBObjectStore, assets: LocalAsset[]) {
+  const byDocument = new Map<string, Map<string, LocalAsset>>();
+  for (const asset of assets) {
+    const byName = byDocument.get(asset.documentId) ?? new Map<string, LocalAsset>();
+    const previous = byName.get(asset.filename);
+    if (!previous || asset.createdAt >= previous.createdAt) byName.set(asset.filename, asset);
+    byDocument.set(asset.documentId, byName);
+  }
+  for (const [documentId, byName] of byDocument) {
+    const request = store.index('byDocument').getAll(IDBKeyRange.only(documentId));
+    request.onsuccess = () => {
+      for (const current of request.result as LocalAsset[]) {
+        const replacement = byName.get(current.filename);
+        if (replacement && replacement.id !== current.id) store.delete(current.id);
+      }
+      for (const asset of byName.values()) store.put(asset);
+    };
+  }
+}

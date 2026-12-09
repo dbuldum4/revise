@@ -1,8 +1,8 @@
 import type { AppPreferences, PaperDocument } from '../../types/document';
-import { isPaperDocument } from './opfs';
+import { isPaperDocument, normalizeDocumentTimes, revisionTime } from './opfs';
 
 const WAL_PREFIX = 'revise:wal:doc:';
-const DOC_INDEX_KEY = 'revise:wal:index';
+const DELETED_PREFIX = 'revise:wal:deleted:';
 const PREFS_KEY = 'revise:prefs:v1';
 
 export function isLocalStorageAvailable(): boolean {
@@ -21,65 +21,75 @@ export const recoveryMirror = {
   writeDocumentSync(doc: PaperDocument): boolean {
     const key = `${WAL_PREFIX}${doc.id}`;
     try {
-      const previous = localStorage.getItem(key);
-      if ((this.readDocument(doc.id)?.updatedAt ?? -Infinity) > doc.updatedAt) return true;
-      const ids = readIndex();
-      const serialized = JSON.stringify(doc);
-      localStorage.setItem(key, serialized);
-      try {
-        if (!ids.includes(doc.id)) {
-          localStorage.setItem(DOC_INDEX_KEY, JSON.stringify([...ids, doc.id]));
-        }
-      } catch {
-        // Avoid consuming quota on an incomplete entry. Keep a concurrent tab's replacement.
-        if (localStorage.getItem(key) === serialized) {
-          if (previous === null) localStorage.removeItem(key);
-          else localStorage.setItem(key, previous);
-        }
-        return false;
-      }
+      if (this.isDeleted(doc.id)) return false;
+      const normalized = normalizeDocumentTimes(doc);
+      if ((this.readDocument(doc.id)?.updatedAt ?? -Infinity) > normalized.updatedAt) return false;
+      localStorage.setItem(key, JSON.stringify(normalized));
       return true;
     } catch {
       return false;
     }
   },
 
-  deleteDocumentSync(docId: string): void {
+  deleteDocumentSync(docId: string): boolean {
     try {
+      localStorage.setItem(`${DELETED_PREFIX}${docId}`, '1');
       localStorage.removeItem(`${WAL_PREFIX}${docId}`);
-      const ids = readIndex().filter((id) => id !== docId);
-      localStorage.setItem(DOC_INDEX_KEY, JSON.stringify(ids));
+      return true;
     } catch {
-      // Ignore storage errors
+      return false;
     }
   },
 
-  listIds(): string[] {
+  isDeleted(id: string): boolean {
     try {
-      const ids = new Set(readIndex());
-      // Two tabs can update the index concurrently. The individual entries remain recoverable.
+      return localStorage.getItem(`${DELETED_PREFIX}${id}`) !== null;
+    } catch {
+      return false;
+    }
+  },
+
+  clearDeletion(id: string): void {
+    try {
+      if (!this.isDeleted(id)) return;
+      localStorage.removeItem(`${WAL_PREFIX}${id}`);
+      localStorage.removeItem(`${DELETED_PREFIX}${id}`);
+    } catch {
+      // IndexedDB is authoritative for restores.
+    }
+  },
+
+  listIds(onError?: () => void): string[] {
+    try {
+      const ids: string[] = [];
       for (let i = 0; i < localStorage.length; i++) {
         const key = localStorage.key(i);
-        if (key?.startsWith(WAL_PREFIX)) ids.add(key.slice(WAL_PREFIX.length));
+        if (key?.startsWith(WAL_PREFIX)) {
+          const id = key.slice(WAL_PREFIX.length);
+          if (!this.isDeleted(id)) ids.push(id);
+        }
       }
-      return [...ids].filter((id) => localStorage.getItem(`${WAL_PREFIX}${id}`) !== null);
+      return ids;
     } catch {
+      onError?.();
       return [];
     }
   },
 
-  readDocument(id: string): PaperDocument | undefined {
+  readDocument(id: string, onError?: () => void): PaperDocument | undefined {
     try {
+      if (this.isDeleted(id)) return;
       const raw = localStorage.getItem(`${WAL_PREFIX}${id}`);
       const parsed: unknown = raw ? JSON.parse(raw) : undefined;
-      if (isPaperDocument(parsed) && parsed.id === id) return parsed;
+      if (isPaperDocument(parsed) && parsed.id === id) return normalizeDocumentTimes(parsed);
+      if (raw !== null) onError?.();
     } catch {
-      // A corrupt entry does not affect other papers.
+      onError?.();
     }
   },
 
-  readAllDocuments(): PaperDocument[] {
-    return this.listIds().map((id) => this.readDocument(id))
+  readAllDocuments(onError?: () => void): PaperDocument[] {
+    return this.listIds(onError).map((id) => this.readDocument(id, onError))
       .filter((doc): doc is PaperDocument => doc !== undefined)
       .sort((a, b) => b.updatedAt - a.updatedAt);
   },
@@ -95,20 +105,10 @@ export const recoveryMirror = {
 
   writePreferences(prefs: AppPreferences): void {
     try {
+      if (revisionTime(this.readPreferences()?.updatedAt ?? 0) > revisionTime(prefs.updatedAt ?? 0)) return;
       localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
     } catch {
       // Ignore quota issues
     }
   },
 };
-
-function readIndex(): string[] {
-  const raw = localStorage.getItem(DOC_INDEX_KEY);
-  if (!raw) return [];
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
-  } catch {
-    return [];
-  }
-}

@@ -1,5 +1,6 @@
 import type { LocalAsset, PaperDocument } from '../../types/document';
 import { parseFrontmatterDocument, serializeFrontmatterDocument } from '../parser';
+import { parse as parseYaml } from 'yaml';
 import { idbStore } from './indexedDb';
 import {
   availableStem,
@@ -9,6 +10,7 @@ import {
   isRecord,
   quickHash,
   removeEntryIfPresent,
+  revisionTime,
   sanitizeFilename,
   writeFile,
 } from './opfs';
@@ -183,50 +185,57 @@ class DiskFolderSync {
     return { connected: false, mode: 'none' };
   }
 
-  async readFolder(localDocs: PaperDocument[], includeFigures = false): Promise<FolderContents> {
+  async readFolder(localDocs: PaperDocument[], includeFigures = false, matchLegacyTitle = false): Promise<FolderContents> {
     const files = await this.readFiles(false);
     const markdown = files.filter(({ relativePath }) => /\.md$/i.test(relativePath))
       .sort((a, b) => a.relativePath.localeCompare(b.relativePath));
     const bibtex = files.filter(({ relativePath }) => /\.bib$/i.test(relativePath));
-    const bibByStem = groupBy(bibtex, (file) => sanitizeFilename(fileStem(file.relativePath)));
+    const bibPairs = pairBibliographies(markdown, bibtex);
     const legacyBySlug = groupBy(localDocs, (doc) => sanitizeFilename(doc.slug || doc.id));
     const records: DiskDocument[] = [];
     const taken = new Set(files.map((file) => fileStem(file.relativePath).toLowerCase()));
     const unreadable = new Set(files.filter((file) => file.unreadable)
       .map((file) => sanitizeFilename(fileStem(file.relativePath))));
-    const parsed = markdown.filter((file) => !file.unreadable).map((file) => ({
-      file,
-      ...readRevision(file.content),
-    }));
+    const parsed = markdown.filter((file) => !file.unreadable).flatMap((file) => {
+      const revision = readRevision(file.content);
+      if (revision) return [{ file, ...revision }];
+      unreadable.add(sanitizeFilename(fileStem(file.relativePath)));
+      return [];
+    });
     // Marked files have stable identity. A legacy file may only claim an unused local ID.
     const usedIds = new Set(parsed.flatMap(({ revision }) => revision ? [revision.id] : []));
     const localById = new Map(localDocs.map((doc) => [doc.id, doc]));
     const legacyByStem = groupBy(parsed.filter(({ revision }) => !revision),
       ({ file }) => sanitizeFilename(fileStem(file.relativePath)));
-    const markdownByStem = groupBy(markdown, (file) => sanitizeFilename(fileStem(file.relativePath)));
 
     for (const { file, revision, markdown: content } of parsed) {
       const stem = fileStem(file.relativePath);
       const slug = sanitizeFilename(stem);
-      const bibCandidates = bibByStem.get(slug) ?? [];
-      const paired = bibCandidates.find(({ relativePath }) => fileStem(relativePath) === stem) ??
-        bibCandidates.find(({ relativePath }) => fileStem(relativePath).toLowerCase() === stem.toLowerCase()) ??
-        (bibCandidates.length === 1 && markdownByStem.get(slug)?.length === 1 ? bibCandidates[0] : undefined);
+      const paired = bibPairs.get(file.relativePath);
       if (paired?.unreadable) {
         unreadable.add(slug);
         continue;
       }
       const bibliography = paired?.content ?? '';
       const { metadata, body } = parseFrontmatterDocument(content);
+      const canonical = portableMarkdown({ metadata, body });
+      const matches = (doc: PaperDocument) => bibliography.trim() === doc.bibtex.trim() &&
+        canonical === portableMarkdown(doc);
       const legacyId = `disk-${slug}`;
       const suffixedId = `${legacyId}-${quickHash(file.relativePath)}`;
-      const legacyDocs = [...new Map((legacyBySlug.get(slug) ?? []).map((doc) => [doc.id, doc])).values()];
-      const identical = legacyDocs.find((doc) => !usedIds.has(doc.id) &&
-        portableContentMatches(doc, content, bibliography));
-      const uniqueSlug = legacyByStem.get(slug)?.length === 1 && legacyDocs.length === 1
-        ? legacyDocs[0] : undefined;
+      const legacyCandidates = legacyBySlug.get(slug) ?? [];
+      const legacyDocs = [...new Map(legacyCandidates.map((doc) => [doc.id, doc])).values()];
+      const identical = [...new Map(legacyCandidates.filter((doc) => !usedIds.has(doc.id) && matches(doc))
+        .map((doc) => [doc.id, doc])).values()];
+      // Legacy names carry no ID. A slug can only bridge a changed file during an
+      // explicit scan if the title agrees and neither side has a second candidate.
+      const uniqueSlug = matchLegacyTitle && legacyByStem.get(slug)?.length === 1 && legacyDocs.length === 1 &&
+        !/^untitled(?: document)?$/i.test(metadata.title.trim()) &&
+        legacyDocs[0].metadata.title === metadata.title ? legacyDocs[0] : undefined;
       const matched = revision ? localById.get(revision.id) :
-        identical ?? localById.get(suffixedId) ?? uniqueSlug;
+        localById.get(suffixedId) ??
+        (localById.get(legacyId)?.slug === slug && legacyByStem.get(slug)?.length === 1 ? localById.get(legacyId) : undefined) ??
+        (identical.length === 1 ? identical[0] : uniqueSlug);
       const legacyMatch = matched && !usedIds.has(matched.id) ? matched : undefined;
       const diskId = legacyByStem.get(slug)?.length === 1 && !usedIds.has(legacyId) &&
         !localById.has(legacyId) ? legacyId : availableStem(suffixedId, file.relativePath,
@@ -238,8 +247,9 @@ class DiskFolderSync {
       // Revise writes the bibliography first. If a save stopped before committing Markdown,
       // its bibliography may already match the locally saved revision.
       const localBib = matched?.bibtex.trim() === bibliography.trim();
-      const mdTime = revision && sameMarkdown ? revision.updatedAt : file.updatedAt;
-      const updatedAt = sameBib || localBib ? mdTime : Math.max(mdTime, paired?.updatedAt ?? file.updatedAt);
+      const fileTime = revisionTime(Math.floor(file.updatedAt));
+      const mdTime = revision && sameMarkdown ? revisionTime(revision.updatedAt) : fileTime;
+      const updatedAt = sameBib || localBib ? mdTime : Math.max(mdTime, revisionTime(Math.floor(paired?.updatedAt ?? fileTime)));
       records.push({
         doc: {
           id,
@@ -247,12 +257,13 @@ class DiskFolderSync {
           metadata,
           body,
           bibtex: bibliography,
-          createdAt: matched?.createdAt ?? revision?.createdAt ?? updatedAt,
+          createdAt: revisionTime(matched?.createdAt ?? revision?.createdAt ?? updatedAt),
           updatedAt,
         },
         markdownPath: file.relativePath,
         bibtexPath: paired?.relativePath,
-        matches: (doc) => portableContentMatches(doc, content, bibliography),
+        matchedByLegacyTitle: Boolean(!revision && identical.length === 0 && uniqueSlug && legacyMatch === uniqueSlug),
+        matches,
       });
     }
 
@@ -264,7 +275,7 @@ class DiskFolderSync {
         unreadable.add('figures/');
       }
     }
-    return { records, taken, unreadable, figures };
+    return { records, taken, unreadable, figures, paths: new Set(files.map((file) => file.relativePath.toLowerCase())) };
   }
 
   async importDocumentsFromDisk(): Promise<PaperDocument[]> {
@@ -290,8 +301,12 @@ class DiskFolderSync {
     const stem = existing && !renamed ? fileStem(existing.markdownPath) :
       availableStem(slug, doc.id, (candidate) => contents.taken.has(candidate.toLowerCase()));
     const mdPath = existing && !renamed ? existing.markdownPath : `${stem}.md`;
-    const bibPath = existing && !renamed && existing.bibtexPath ? existing.bibtexPath : `${stem}.bib`;
+    const defaultBibPath = `${stem}.bib`;
+    const bibPath = existing && !renamed && existing.bibtexPath ? existing.bibtexPath : defaultBibPath;
     const bib = doc.bibtex.trim();
+    if (bib && existing && !renamed && !existing.bibtexPath && contents.paths.has(bibPath.toLowerCase())) {
+      throw new Error('The matching bibliography is already in use');
+    }
     const md = serializeFrontmatterDocument(doc.metadata, doc.body).replace(/\r\n/g, '\n');
     const revision: DiskRevision = {
       id: doc.id,
@@ -316,9 +331,9 @@ class DiskFolderSync {
     return true;
   }
 
-  async deleteDocumentFromDisk(doc: PaperDocument): Promise<void> {
+  async deleteDocumentFromDisk(doc: PaperDocument, folder?: FolderContents): Promise<void> {
     if (!this.getState().connected) return;
-    const contents = await this.readFolder([doc]);
+    const contents = folder ?? await this.readFolder([doc]);
     if (contents.unreadable.has(sanitizeFilename(doc.slug || doc.id))) {
       throw new Error('Could not read files for the paper being deleted');
     }
@@ -337,10 +352,12 @@ class DiskFolderSync {
   }
 
   async writeAsset(asset: LocalAsset): Promise<void> {
+    if (!asset.filename.startsWith('figures/')) throw new Error('Invalid figure path');
     await this.writePath(asset.filename, decodeAsset(asset.dataUrl));
   }
 
   async deleteAssetFromDisk(filename: string): Promise<void> {
+    if (!filename.startsWith('figures/')) throw new Error('Invalid figure path');
     await this.deletePath(filename);
   }
 
@@ -391,17 +408,24 @@ class DiskFolderSync {
     }
 
     const files: DiskFile[] = [];
+    let scanned = 0;
+    let remaining = 128 * 1024 * 1024;
     for await (const [name, handle] of directoryEntries(dir)) {
+      if (++scanned > 10_000) throw new Error('Connected folder exceeds the file count limit');
       if (!figures && !/\.(md|bib)$/i.test(name)) continue;
       const relativePath = figures ? `figures/${name}` : name;
       try {
         if (handle.kind !== 'file') throw new Error('Expected file');
         const file = await (handle as FileSystemFileHandle).getFile();
+        if (file.size > Math.min(remaining, (figures ? 32 : 8) * 1024 * 1024)) {
+          throw new Error('File exceeds the size limit');
+        }
         files.push({
           relativePath,
           content: figures ? encodeAsset(new Uint8Array(await file.arrayBuffer())) : await file.text(),
           updatedAt: file.lastModified,
         });
+        remaining -= file.size;
       } catch {
         files.push({ relativePath, content: '', updatedAt: 0, unreadable: true });
       }
@@ -430,6 +454,7 @@ interface DiskDocument {
   doc: PaperDocument;
   markdownPath: string;
   bibtexPath?: string;
+  matchedByLegacyTitle: boolean;
   matches(doc: PaperDocument): boolean;
 }
 
@@ -438,6 +463,7 @@ export interface FolderContents {
   taken: Set<string>;
   unreadable: Set<string>;
   figures: DiskFile[];
+  paths: Set<string>;
 }
 
 function fileStem(filename: string): string {
@@ -455,32 +481,51 @@ function groupBy<T>(items: T[], key: (item: T) => string): Map<string, T[]> {
   return groups;
 }
 
-function readRevision(raw: string): { markdown: string; revision?: DiskRevision } {
-  const markdown = raw.replace(/\r\n/g, '\n');
-  const marker = /^---\nreviseSync: (\{[^\n]*\})\n/.exec(markdown);
-  if (marker) {
-    try {
-      const revision: unknown = JSON.parse(marker[1]);
-      if (isRecord(revision) && isDocumentId(revision.id) && typeof revision.slug === 'string' &&
-        typeof revision.markdownHash === 'string' && typeof revision.bibtexHash === 'string' &&
-        typeof revision.createdAt === 'number' &&
-        Number.isFinite(revision.createdAt) && typeof revision.updatedAt === 'number' &&
-        Number.isFinite(revision.updatedAt)) {
-        const { id, slug, markdownHash, bibtexHash, createdAt, updatedAt } = revision;
-        return { markdown: '---\n' + markdown.slice(marker[0].length), revision: {
-          id, slug, markdownHash, bibtexHash, createdAt, updatedAt,
-        } };
+function pairBibliographies(markdown: DiskFile[], bibtex: DiskFile[]): Map<string, DiskFile> {
+  const pairs = new Map<string, DiskFile>();
+  const assigned = new Set<DiskFile>();
+  const stem = (file: DiskFile) => fileStem(file.relativePath);
+  for (const key of [stem, (file: DiskFile) => stem(file).toLowerCase(),
+    (file: DiskFile) => sanitizeFilename(stem(file))]) {
+    const sources = groupBy(bibtex.filter((file) => !assigned.has(file)), key);
+    const targets = groupBy(markdown.filter((file) => !pairs.has(file.relativePath)), key);
+    for (const [name, files] of targets) {
+      const candidates = sources.get(name);
+      if (files.length === 1 && candidates?.length === 1) {
+        pairs.set(files[0].relativePath, candidates[0]);
+        assigned.add(candidates[0]);
       }
-    } catch {
-      // Treat damaged revision metadata as a regular Markdown file.
     }
   }
-  return { markdown };
+  return pairs;
 }
 
-function portableContentMatches(doc: PaperDocument, markdown: string, bibtex: string): boolean {
-  return bibtex.trim() === doc.bibtex.trim() &&
-    markdown === serializeFrontmatterDocument(doc.metadata, doc.body).replace(/\r\n/g, '\n');
+function readRevision(raw: string): { markdown: string; revision?: DiskRevision } | undefined {
+  const markdown = raw.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
+  if (!markdown.startsWith('---\n')) return { markdown };
+  const header = /^---\n([\s\S]*?)\n---(?:\n|$)/.exec(markdown);
+  if (!header) return /^reviseSync:/m.test(markdown) ? undefined : { markdown };
+  if (!/^reviseSync:/m.test(header[1])) return { markdown };
+
+  try {
+    const inline = /^reviseSync: (\{[^\n]*\})\n/m.exec(header[0]);
+    const revision: unknown = inline ? JSON.parse(inline[1]) : parseYaml(header[1])?.reviseSync;
+    if (!isRecord(revision) || !isDocumentId(revision.id) || typeof revision.slug !== 'string' ||
+      typeof revision.markdownHash !== 'string' || typeof revision.bibtexHash !== 'string' ||
+      typeof revision.createdAt !== 'number' || !Number.isFinite(revision.createdAt) ||
+      typeof revision.updatedAt !== 'number' || !Number.isFinite(revision.updatedAt)) return;
+    const { id, slug, markdownHash, bibtexHash, createdAt, updatedAt } = revision;
+    return {
+      markdown: inline ? markdown.slice(0, inline.index) + markdown.slice(inline.index + inline[0].length) : markdown,
+      revision: { id, slug, markdownHash, bibtexHash, createdAt, updatedAt },
+    };
+  } catch {
+    // A damaged sync header is unreadable until the file is repaired or removed.
+  }
+}
+
+function portableMarkdown(doc: Pick<PaperDocument, 'metadata' | 'body'>): string {
+  return serializeFrontmatterDocument(doc.metadata, doc.body).replace(/\r\n/g, '\n');
 }
 
 function splitPath(path: string): string[] {

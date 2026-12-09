@@ -66,14 +66,31 @@ function useIdb(initial: PaperDocument[] = []) {
   const snapshots = new Map<string, DocumentSnapshot>();
   const assets = new Map<string, LocalAsset>();
   const meta = new Map<string, unknown>();
+  const deleted = new Set<string>();
+  const replaceAsset = async (asset: LocalAsset) => {
+    for (const current of assets.values()) {
+      if (current.documentId === asset.documentId && current.filename === asset.filename) assets.delete(current.id);
+    }
+    assets.set(asset.id, asset);
+  };
   vi.spyOn(idbStore, 'listDocuments').mockImplementation(async () => [...documents.values()]);
   vi.spyOn(idbStore, 'getDocument').mockImplementation(async (id) => documents.get(id));
   const write = async (doc: PaperDocument) => { documents.set(doc.id, doc); };
   const putDocument = vi.spyOn(idbStore, 'putDocument').mockImplementation(write);
   vi.spyOn(idbStore, 'deleteDocument').mockImplementation(async (id) => {
+    deleted.add(id);
     documents.delete(id);
     for (const snap of snapshots.values()) if (snap.documentId === id) snapshots.delete(snap.id);
     for (const asset of assets.values()) if (asset.documentId === id) assets.delete(asset.id);
+  });
+  vi.spyOn(idbStore, 'listDeletedDocumentIds').mockImplementation(async () => [...deleted]);
+  const restoreVault = vi.spyOn(idbStore, 'restoreVault').mockImplementation(async (docs, history, figures) => {
+    for (const doc of docs) {
+      documents.set(doc.id, doc);
+      deleted.delete(doc.id);
+    }
+    for (const snap of history) snapshots.set(snap.id, snap);
+    for (const asset of figures) await replaceAsset(asset);
   });
   vi.spyOn(idbStore, 'listSnapshots').mockImplementation(async (id) => [...snapshots.values()]
     .filter((snap) => !id || snap.documentId === id).sort((a, b) => b.timestamp - a.timestamp));
@@ -82,12 +99,13 @@ function useIdb(initial: PaperDocument[] = []) {
   vi.spyOn(idbStore, 'listAssets').mockImplementation(async (id) => [...assets.values()]
     .filter((asset) => !id || asset.documentId === id));
   vi.spyOn(idbStore, 'putAsset').mockImplementation(async (asset) => { assets.set(asset.id, asset); });
+  vi.spyOn(idbStore, 'replaceAsset').mockImplementation(replaceAsset);
   vi.spyOn(idbStore, 'deleteAsset').mockImplementation(async (id) => { assets.delete(id); });
   vi.spyOn(idbStore, 'getPreferences').mockResolvedValue(undefined);
   vi.spyOn(idbStore, 'getMeta').mockImplementation(async <T>(key: string) => meta.get(key) as T | undefined);
   vi.spyOn(idbStore, 'setMeta').mockImplementation(async (key, value) => { meta.set(key, value); });
   vi.spyOn(idbStore, 'deleteMeta').mockImplementation(async (key) => { meta.delete(key); });
-  return { documents, snapshots, assets, putDocument, write };
+  return { documents, snapshots, assets, putDocument, write, restoreVault };
 }
 
 type DiskFiles = Awaited<ReturnType<ReviseDesktopAPI['readFolderFiles']>>;
@@ -134,12 +152,14 @@ interface TestDirectory {
   contents: Map<string, { text: string; bytes?: Uint8Array }>;
   dirs: Map<string, TestDirectory>;
   aborted: ReturnType<typeof vi.fn>;
+  failedCloses: Set<string>;
 }
 
 function directory(name: string): TestDirectory {
   const contents: TestDirectory['contents'] = new Map();
   const dirs: TestDirectory['dirs'] = new Map();
   const aborted = vi.fn();
+  const failedCloses = new Set<string>();
   const handle = {
     name,
     kind: 'directory',
@@ -163,6 +183,7 @@ function directory(name: string): TestDirectory {
             text: async () => data.text,
             arrayBuffer: async () => data.bytes?.buffer ?? new ArrayBuffer(0),
             lastModified: 8_000,
+            size: data.bytes?.byteLength ?? data.text.length,
           };
         },
         async createWritable() {
@@ -172,7 +193,10 @@ function directory(name: string): TestDirectory {
               if (filename === 'fail.md') throw new Error('Write failed');
               data = typeof content === 'string' ? { text: content } : { text: '', bytes: content };
             },
-            async close() { if (data) contents.set(filename, data); },
+            async close() {
+              if (failedCloses.has(filename)) throw new Error('Close failed');
+              if (data) contents.set(filename, data);
+            },
             abort: async () => { aborted(); },
           };
         },
@@ -188,7 +212,7 @@ function directory(name: string): TestDirectory {
     queryPermission: async () => 'granted',
     requestPermission: async () => 'granted',
   };
-  return { handle: handle as unknown as FileSystemDirectoryHandle, contents, dirs, aborted };
+  return { handle: handle as unknown as FileSystemDirectoryHandle, contents, dirs, aborted, failedCloses };
 }
 
 function useOpfs() {
@@ -364,16 +388,20 @@ describe('Storage recovery and folder reconciliation', () => {
     expect(vault.dirs.get('second.revise.json.files')?.contents.get('untitled.md')?.text).toContain(second.body);
   });
 
-  it('rolls back a WAL entry when indexing runs out of quota and reports degraded health', () => {
+  it('recovers a WAL payload without a separate index and reports an actual quota failure', () => {
     const original = Storage.prototype.setItem;
     vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key, value) {
-      if (key === 'revise:wal:index') throw new DOMException('Full', 'QuotaExceededError');
+      if (key === 'revise:wal:index' || key === 'revise:wal:doc:too-large') {
+        throw new DOMException('Full', 'QuotaExceededError');
+      }
       original.call(this, key, value);
     });
 
     storageManager.mirrorSync(paper());
 
-    expect(localStorage.getItem('revise:wal:doc:paper')).toBeNull();
+    expect(recoveryMirror.readAllDocuments()).toEqual([paper()]);
+    storageManager.mirrorSync(paper('large', 'too-large'));
+    expect(localStorage.getItem('revise:wal:doc:too-large')).toBeNull();
     expect(storageManager.getHealth().recoveryMirror.status).toBe('degraded');
   });
 
@@ -456,11 +484,11 @@ describe('Storage recovery and folder reconciliation', () => {
 
   it('does not replace a paper when its safety snapshot fails', async () => {
     const doc = paper();
-    const { documents } = useIdb([doc]);
-    vi.mocked(idbStore.putSnapshot).mockRejectedValueOnce(new Error('disk full'));
+    const { documents, restoreVault } = useIdb([doc]);
+    restoreVault.mockRejectedValueOnce(new Error('disk full'));
     await expect(storageManager.importFullVaultBackup(JSON.stringify({
       documents: [{ ...doc, body: 'Different' }],
-    }))).rejects.toThrow('Could not save the snapshot');
+    }))).rejects.toThrow('Could not restore the vault and its safety snapshots');
     expect(documents.get(doc.id)).toEqual(doc);
   });
 
@@ -535,5 +563,221 @@ describe('Storage recovery and folder reconciliation', () => {
       id: 'figure', documentId: doc.id, filename: 'figures/one.png', mimeType: 'image/png',
       dataUrl: 'data:image/png;base64,AQ==', sizeBytes: 1, createdAt: 0,
     })).rejects.toThrow('Could not save the figure');
+  });
+
+  it('neutralizes future clock values in the archive, on disk, and in already-stored revisions', async () => {
+    const original = paper();
+    const future = Number.MAX_VALUE;
+    const archive = JSON.stringify({ documents: [{ ...original, updatedAt: future }] });
+    expect((await parseVaultBackup(archive)).documents[0].updatedAt).toBe(0);
+    const { documents } = useIdb([{ ...original, updatedAt: future }]);
+    const disk = useDesktop();
+    await storageManager.connectDiskFolder([original]);
+    const prior = disk.files.get('paper.md')!;
+    disk.files.set(prior.relativePath, {
+      ...prior,
+      content: prior.content.replace(/"updatedAt":\d+/, `"updatedAt":${future}`),
+      updatedAt: future,
+    });
+
+    const edit = { ...original, updatedAt: 9_000, body: 'New local text\n' };
+    await storageManager.saveDocument(edit, { createAutoSnapshot: false });
+
+    expect(documents.get(edit.id)).toEqual(edit);
+    expect((await storageManager.boot()).documents).toEqual([edit]);
+    expect(disk.files.get('paper.md')?.content).toContain(edit.body);
+  });
+
+  it('keeps the last committed Markdown when a web stream fails to close and rejects damaged sync headers', async () => {
+    const doc = paper();
+    useIdb([doc]);
+    const folder = directory('papers');
+    Object.defineProperty(window, 'showDirectoryPicker', { value: async () => folder.handle, configurable: true });
+    await storageManager.connectDiskFolder([doc]);
+    const before = folder.contents.get('paper.md')!;
+    folder.failedCloses.add('paper.md');
+    const local = { ...doc, updatedAt: 2_000, body: 'Edit awaiting disk sync\n' };
+
+    await storageManager.saveDocument(local, { createAutoSnapshot: false });
+    expect(folder.aborted).toHaveBeenCalledOnce();
+    expect(folder.contents.get('paper.md')).toBe(before);
+
+    folder.contents.set('paper.md', { text: before.text.split('\n').slice(0, 2).join('\n') + '\n' });
+    expect((await storageManager.boot()).documents).toEqual([local]);
+    expect(storageManager.getHealth().diskFolder.status).toBe('degraded');
+  });
+
+  it('leaves a colliding legacy file intact and gives an edited paper its own filename', async () => {
+    const first = { ...paper('manuscript', 'first'), body: 'First draft\n' };
+    const second = { ...paper('manuscript', 'second'), body: 'Second draft\n' };
+    useIdb([first, second]);
+    const disk = useDesktop();
+    await window.reviseDesktop!.selectFolder();
+    await storageManager.connectDiskFolder([first, second]);
+    disk.files.clear();
+    const legacy = diskPaper(second);
+    disk.files.set(legacy.relativePath, legacy);
+
+    await storageManager.saveDocument({ ...first, body: 'New first draft\n', updatedAt: 2_000 });
+
+    expect(disk.files.get('manuscript.md')).toEqual(legacy);
+    expect([...disk.files.values()].some((file) => file.content.includes('New first draft'))).toBe(true);
+  });
+
+  it('reports a disk conflict and preserves both edits in the document history on boot', async () => {
+    const doc = paper();
+    const { snapshots } = useIdb([doc]);
+    const disk = useDesktop();
+    await storageManager.connectDiskFolder([doc]);
+    const file = disk.files.get('paper.md')!;
+    disk.files.set('paper.md', { ...file, content: file.content.replace(doc.body, 'Disk edit\n'), updatedAt: 3_000 });
+    const edit = { ...doc, body: 'Local edit\n', updatedAt: 2_000 };
+
+    await storageManager.saveDocument(edit, { createAutoSnapshot: false });
+
+    expect(storageManager.getHealth().diskFolder).toMatchObject({ status: 'degraded', detail: expect.stringContaining('newer disk revision') });
+    expect(disk.files.get('paper.md')?.content).toContain('Disk edit');
+    expect((await storageManager.boot()).documents[0].body).toBe('Disk edit\n');
+    expect([...snapshots.values()]).toEqual([expect.objectContaining({ reason: 'pre-import', body: edit.body })]);
+  });
+
+  it('matches reformatted legacy YAML and retains the other paper’s case-sensitive bibliography', async () => {
+    const upper = { ...paper('paper', 'upper'), body: 'Upper\n', bibtex: '@book{upper}' };
+    const lower = { ...paper('paper', 'lower'), body: 'Lower\n' };
+    useIdb([upper, lower]);
+    const reformatted = diskPaper(upper, 'Paper.md');
+    reformatted.content = reformatted.content.replace(/^title: (.*)$/m, (_, title: string) => `title: ${JSON.stringify(title)}`);
+    const disk = useDesktop([
+      reformatted, diskPaper(lower, 'paper.md'),
+      { relativePath: 'Paper.BIB', updatedAt: 1_000, content: upper.bibtex },
+    ]);
+
+    expect((await storageManager.connectDiskFolder([upper, lower])).importedDocs).toEqual([]);
+    const edit = { ...lower, body: 'Edited lower\n', updatedAt: 2_000 };
+    await storageManager.saveDocument(edit, { createAutoSnapshot: false });
+
+    expect(disk.files.get('Paper.BIB')?.content).toBe(upper.bibtex);
+    expect(disk.files.get('paper.md')?.content).toContain(edit.body);
+    expect([...disk.files.keys()].sort()).toEqual(['Paper.BIB', 'Paper.md', 'paper.md']);
+  });
+
+  it('recognizes a synced revision after a UTF-8 BOM is added', async () => {
+    const original = paper();
+    useIdb([original]);
+    const disk = useDesktop();
+    await storageManager.connectDiskFolder([original]);
+    const file = disk.files.get('paper.md')!;
+    disk.files.set('paper.md', { ...file, content: '\uFEFF' + file.content, updatedAt: 5_000 });
+    const edit = { ...original, body: 'Newer by revision clock\n', updatedAt: 2_000 };
+
+    await storageManager.saveDocument(edit, { createAutoSnapshot: false });
+
+    expect(disk.files.get('paper.md')?.content).toContain(edit.body);
+  });
+
+  it('stamps new vault documents at restore time and leaves all data unchanged on transaction failure', async () => {
+    const old = paper('old', 'old');
+    const fresh = paper('fresh', 'fresh');
+    const { documents, assets, restoreVault, snapshots } = useIdb([old]);
+    const existingFigure: LocalAsset = {
+      id: 'existing', documentId: old.id, filename: 'figures/a.png', mimeType: 'image/png',
+      dataUrl: 'data:image/png;base64,AQ==', sizeBytes: 1, createdAt: time,
+    };
+    await idbStore.putAsset(existingFigure);
+    const replacement = { ...existingFigure, id: 'replacement', dataUrl: 'data:image/png;base64,Ag==' };
+    const archive = JSON.stringify({ documents: [{ ...old, body: 'Restored old\n' }, fresh], assets: [replacement] });
+    restoreVault.mockRejectedValueOnce(new Error('transaction aborted'));
+
+    await expect(storageManager.importFullVaultBackup(archive)).rejects.toThrow('Could not restore the vault');
+    expect([...documents.values()]).toEqual([old]);
+    expect([...assets.values()]).toEqual([existingFigure]);
+    expect(snapshots.size).toBe(0);
+
+    const restored = await storageManager.importFullVaultBackup(archive);
+    expect(restored.every((doc) => doc.updatedAt > time)).toBe(true);
+    expect(restored.find((doc) => doc.id === fresh.id)?.createdAt).toBe(time);
+    expect([...assets.values()]).toEqual([replacement]);
+  });
+
+  it('rejects a full export when a supported layer is unreadable and bounds archive item counts', async () => {
+    useIdb([paper()]);
+    vi.mocked(idbStore.listSnapshots).mockRejectedValueOnce(new Error('read failed'));
+    await expect(storageManager.exportFullVaultBackup()).rejects.toThrow('history or figures');
+    await expect(parseVaultBackup(JSON.stringify({ documents: Array(5_001).fill(null) })))
+      .rejects.toThrow('item limit');
+  });
+
+  it('pauses extraction when the JSON stream exceeds the vault byte budget', async () => {
+    const archive = await exportVaultZip({ documents: [], snapshots: [], assets: [] });
+    const oversized = Object.defineProperty(new Uint8Array(), 'byteLength', { value: 100 * 1024 * 1024 });
+    let onData: (chunk: Uint8Array) => void = () => {};
+    const stream = {
+      on(name: string, callback: (chunk: Uint8Array) => void) {
+        if (name === 'data') onData = callback;
+        return this;
+      },
+      pause: vi.fn(),
+      resume: () => onData(oversized),
+    };
+    const file = { internalStream: () => stream };
+    vi.spyOn(JSZip, 'loadAsync').mockResolvedValue({ file: () => file } as unknown as JSZip);
+
+    await expect(parseVaultBackup(archive.bytes)).rejects.toThrow('JSON exceeds the size limit');
+    expect(stream.pause).toHaveBeenCalledOnce();
+  });
+
+  it('keeps a layer degraded when one paper fails to heal and a later paper succeeds', async () => {
+    const first = paper('first', 'first', 2000);
+    const second = paper('second', 'second', 1000);
+    const { documents, putDocument } = useIdb();
+    storageManager.mirrorSync(first);
+    storageManager.mirrorSync(second);
+    putDocument.mockRejectedValueOnce(new Error('disk full'));
+
+    const boot = await storageManager.boot();
+
+    expect(boot.documents).toEqual([first, second]);
+    expect([...documents.values()]).toEqual([second]);
+    expect(boot.health.indexedDb.status).toBe('degraded');
+  });
+
+  it('imports a shared disk figure for a document that has no copy even if another paper has a newer copy', async () => {
+    const docA = { ...paper('a', 'a'), body: '![Figure](figures/shared.png)\n' };
+    const docB = { ...paper('b', 'b'), body: docA.body };
+    const { assets } = useIdb([docA, docB]);
+    useDesktop([], [{ relativePath: 'figures/shared.png', content: 'AQ==', updatedAt: 3_000 }]);
+    await storageManager.saveAsset({
+      id: 'figure-a', documentId: docA.id, filename: 'figures/shared.png', mimeType: 'image/png',
+      dataUrl: 'data:image/png;base64,Ag==', sizeBytes: 1, createdAt: 4_000,
+    });
+
+    await storageManager.connectDiskFolder([docA, docB]);
+
+    expect([...assets.values()]).toEqual(expect.arrayContaining([
+      expect.objectContaining({ documentId: docA.id, dataUrl: 'data:image/png;base64,Ag==' }),
+      expect.objectContaining({ documentId: docB.id, dataUrl: 'data:image/png;base64,AQ==' }),
+    ]));
+  });
+
+  it('prevents a stale tab, a late WAL write, and residual disk copies from reviving a deleted document', async () => {
+    const doc = paper();
+    const { documents } = useIdb([doc]);
+    const disk = useDesktop();
+    await storageManager.connectDiskFolder([doc]);
+    const oldFile = disk.files.get('paper.md')!;
+    await storageManager.deleteDocument(doc);
+    disk.files.set(oldFile.relativePath, oldFile);
+    const stale = { ...doc, body: 'Edit in another tab\n', updatedAt: 2_000 };
+    storageManager.mirrorSync(stale);
+    // Simulate a write which had already passed its precheck before deletion.
+    localStorage.setItem(`revise:wal:doc:${doc.id}`, JSON.stringify(stale));
+    await storageManager.saveDocument(stale);
+    await storageManager.connectDiskFolder([stale]);
+
+    expect(documents.has(doc.id)).toBe(false);
+    expect((await storageManager.boot()).documents.some((entry) => entry.id === doc.id)).toBe(false);
+    await storageManager.importFullVaultBackup(JSON.stringify({ documents: [doc] }));
+    expect(recoveryMirror.isDeleted(doc.id)).toBe(false);
+    expect(documents.get(doc.id)?.body).toBe(doc.body);
   });
 });
