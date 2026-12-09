@@ -1,0 +1,207 @@
+name: GitHub Pages & PR Previews
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: gh-pages-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy-main:
+    name: Deploy Main to GitHub Pages
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Build web app for GitHub Pages
+        env:
+          VITE_BASE_PATH: /${{ github.event.repository.name }}/
+        run: npm run build
+
+      - name: Publish root to gh-pages (preserving pr-preview/)
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          PAGES_DIR="$(mktemp -d)"
+          if git ls-remote --exit-code --heads origin gh-pages >/dev/null 2>&1; then
+            git fetch origin gh-pages --depth=1
+            git worktree add "$PAGES_DIR" origin/gh-pages
+            cd "$PAGES_DIR"
+            git checkout -B gh-pages
+          else
+            git worktree add --detach "$PAGES_DIR"
+            cd "$PAGES_DIR"
+            git checkout --orphan gh-pages
+            git rm -rf . >/dev/null 2>&1 || true
+          fi
+
+          # Remove old root files while keeping pr-preview/ intact
+          find . -mindepth 1 -maxdepth 1 ! -name '.git' ! -name 'pr-preview' -exec rm -rf {} +
+          cp -r "${GITHUB_WORKSPACE}/dist/." .
+          touch .nojekyll
+
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "deploy: main (${GITHUB_SHA::7})"
+            git push origin gh-pages
+          else
+            echo "No changes to deploy."
+          fi
+
+  deploy-pr-preview:
+    name: Deploy PR Preview to GitHub Pages
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.action != 'closed' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout PR head
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Build web app for PR preview path
+        env:
+          VITE_BASE_PATH: /${{ github.event.repository.name }}/pr-preview/pr-${{ github.event.pull_request.number }}/
+        run: npm run build
+
+      - name: Publish PR preview to gh-pages
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          PR_NUM="${{ github.event.pull_request.number }}"
+          PAGES_DIR="$(mktemp -d)"
+          if git ls-remote --exit-code --heads origin gh-pages >/dev/null 2>&1; then
+            git fetch origin gh-pages --depth=1
+            git worktree add "$PAGES_DIR" origin/gh-pages
+            cd "$PAGES_DIR"
+            git checkout -B gh-pages
+          else
+            git worktree add --detach "$PAGES_DIR"
+            cd "$PAGES_DIR"
+            git checkout --orphan gh-pages
+            git rm -rf . >/dev/null 2>&1 || true
+          fi
+
+          mkdir -p "pr-preview/pr-${PR_NUM}"
+          rm -rf "pr-preview/pr-${PR_NUM}"/*
+          cp -r "${GITHUB_WORKSPACE}/dist/." "pr-preview/pr-${PR_NUM}/"
+          touch .nojekyll
+
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "deploy: PR #${PR_NUM} preview (${GITHUB_SHA::7})"
+            git push origin gh-pages
+          fi
+
+      - name: Comment PR preview link
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const prNumber = context.issue.number;
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            let baseUrl = `https://${owner}.github.io/${repo}/`;
+            try {
+              const { data: pages } = await github.rest.repos.getPages({ owner, repo });
+              if (pages && pages.html_url) {
+                baseUrl = pages.html_url.replace(/^http:\/\//, 'https://');
+                if (!baseUrl.endsWith('/')) baseUrl += '/';
+              }
+            } catch (_) {
+              // Fallback to github.io URL
+            }
+            const previewUrl = `${baseUrl}pr-preview/pr-${prNumber}/`;
+            const marker = '<!-- revise-pr-preview -->';
+            const body = [
+              marker,
+              '### 🌐 Revise Web Preview',
+              `- **Live Preview:** ${previewUrl}`,
+              `- **Commit:** \`${context.payload.pull_request.head.sha.slice(0, 7)}\``,
+              '',
+              '> _100% client-side static build hosted on GitHub Pages. No cloud or external network requests._',
+            ].join('\n');
+
+            const { data: comments } = await github.rest.issues.listComments({
+              owner,
+              repo,
+              issue_number: prNumber,
+            });
+            const existing = comments.find((c) => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner,
+                repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: prNumber,
+                body,
+              });
+            }
+
+  cleanup-pr-preview:
+    name: Clean Up Closed PR Preview
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.action == 'closed' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Remove PR preview directory from gh-pages
+        run: |
+          if ! git ls-remote --exit-code --heads origin gh-pages >/dev/null 2>&1; then
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          PR_NUM="${{ github.event.pull_request.number }}"
+          PAGES_DIR="$(mktemp -d)"
+          git fetch origin gh-pages --depth=1
+          git worktree add "$PAGES_DIR" origin/gh-pages
+          cd "$PAGES_DIR"
+          git checkout -B gh-pages
+
+          if [ -d "pr-preview/pr-${PR_NUM}" ]; then
+            rm -rf "pr-preview/pr-${PR_NUM}"
+            git add -A
+            git commit -m "chore: clean up PR #${PR_NUM} preview"
+            git push origin gh-pages
+          fi

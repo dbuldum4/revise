@@ -1,0 +1,108 @@
+name: macOS DMG Build
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  build-macos-dmg:
+    name: Build macOS DMG (${{ matrix.arch }})
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ startsWith(github.ref, 'refs/tags/v') && fromJson('["arm64", "x64"]') || fromJson('["arm64"]') }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Build unsigned macOS DMG (${{ matrix.arch }})
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: npm run dist:mac:${{ matrix.arch }}
+
+      - name: Upload macOS DMG & ZIP artifacts
+        id: upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: Revise-macOS-${{ matrix.arch }}
+          path: |
+            release/*.dmg
+            release/*.zip
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Comment macOS DMG artifact link on PR
+        if: >-
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const prNumber = context.issue.number;
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+            const artifactUrl = '${{ steps.upload.outputs.artifact-url }}' || runUrl;
+            const marker = '<!-- revise-macos-dmg -->';
+            const body = [
+              marker,
+              '### 🍎 macOS Desktop Build (Unsigned DMG)',
+              `- **Download Artifact (\`${{ matrix.arch }}\`):** [Revise-macOS-${{ matrix.arch }}](${artifactUrl})`,
+              `- **Workflow Run:** ${runUrl}`,
+              '',
+              '<details><summary>Opening an unsigned macOS app (no Apple Developer ID yet)</summary>',
+              '',
+              '1. Drag **Revise.app** from the `.dmg` into `/Applications`.',
+              '2. Right-click **Revise.app** → **Open** (or run `xattr -cr /Applications/Revise.app` in Terminal once).',
+              '</details>',
+            ].join('\n');
+
+            const { data: comments } = await github.rest.issues.listComments({
+              owner,
+              repo,
+              issue_number: prNumber,
+            });
+            const existing = comments.find((c) => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner,
+                repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: prNumber,
+                body,
+              });
+            }
+
+      - name: Attach DMG to GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "Revise $TAG" --generate-notes
+          fi
+          gh release upload "$TAG" release/*.dmg release/*.zip --clobber
