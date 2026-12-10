@@ -10,6 +10,7 @@ import {
 } from '../core/parser';
 import { renderKatex } from '../core/utils/katex';
 import { resolveFigureWidthCss } from '../core/utils/figureWidth';
+import { resolvePreviewImage } from '../core/utils/previewImage';
 
 interface PreviewRendererProps {
   parsed: ParsedDocument;
@@ -19,11 +20,6 @@ interface PreviewRendererProps {
 }
 
 export const PreviewAssets = React.createContext<ReadonlyMap<string, LocalAsset> | undefined>(undefined);
-
-function resolvePreviewImage(src: string, assets?: ReadonlyMap<string, LocalAsset>) {
-  const url = assets?.get(src)?.dataUrl ?? src;
-  return /^data:image\/[a-z0-9.+-]+[;,]/i.test(url) || url.startsWith('blob:') ? url : undefined;
-}
 
 export const PreviewRenderer: React.FC<PreviewRendererProps> = ({
   parsed,

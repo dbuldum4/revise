@@ -344,6 +344,127 @@ describe('live preview decorations', () => {
     expect(view.contentDOM.querySelector('hr.cm-live-hr')).toBeNull();
     expect(view.contentDOM.textContent).toContain('---');
   });
+
+  it('renders inline images in paragraphs and tables, rejects remote/non-image URLs, and remeasures on load/error', () => {
+    const documentId = `editor-inline-img-${nextDocumentId++}`;
+    const dataUrl = 'data:image/png;base64,YQ==';
+    const doc = [
+      'Start',
+      '',
+      'See ![Local icon](figures/icon.png) and ![Remote](https://example.com/a.png) here.',
+      '',
+      '![Blocked](data:text/html,<h1>x</h1>)',
+      '',
+      '| Icon |',
+      '| --- |',
+      '| ![Cell icon](figures/icon.png) |',
+    ].join('\n');
+    const { view } = mountEditor(doc, {
+      documentId,
+      assets: [{
+        id: 'asset-icon',
+        documentId,
+        filename: 'figures/icon.png',
+        mimeType: 'image/png',
+        dataUrl,
+        sizeBytes: 2,
+        createdAt: 0,
+      }],
+    });
+    const inlineImages = Array.from(view.contentDOM.querySelectorAll<HTMLImageElement>('img.cm-live-inline-image'));
+    expect(inlineImages).toHaveLength(2);
+    expect(inlineImages.map((img) => [img.alt, img.getAttribute('src')])).toEqual([
+      ['Local icon', dataUrl],
+      ['Cell icon', dataUrl],
+    ]);
+    expect(view.contentDOM.querySelector('.cm-live-inline-image-fallback')?.textContent).toBe('Remote');
+    expect(view.contentDOM.querySelector('.cm-live-figure img')).toBeNull();
+    expect(view.contentDOM.querySelector('.cm-live-figure-placeholder')?.textContent).toContain('data:text/html');
+
+    const measure = vi.spyOn(view, 'requestMeasure');
+    fireEvent.load(inlineImages[0]);
+    fireEvent.error(inlineImages[0]);
+    expect(measure).toHaveBeenCalledTimes(2);
+  });
+
+  it('decorates list markers, footnote definitions, escapes, unnumbered spaced math, callout/warning headers, and mixed refs', () => {
+    const doc = [
+      'Start',
+      '',
+      '## Intro {#sec:intro}',
+      '',
+      '- Bullet item with \\*escaped\\* text[^n1]',
+      '1. Ordered item referencing [@sec:intro; @alpha]',
+      '',
+      '$$ * x^2 $$',
+      '',
+      '::: warning',
+      'Watch out.',
+      ':::',
+      '',
+      '[^n1]: Footnote body with $y=1$.',
+    ].join('\n');
+    const { view } = mountEditor(doc);
+    expect(view.contentDOM.querySelector('.cm-live-list-bullet')?.textContent).toBe('•');
+    expect(view.contentDOM.querySelector('.cm-live-list-marker')?.textContent).toBe('1.');
+    expect(view.contentDOM.textContent).toContain('with *escaped* text');
+    expect(view.contentDOM.querySelector('.cm-live-chip-ref')?.textContent).toBe('Section 1.1; (Smith, 2024)');
+    const mathBlock = view.contentDOM.querySelector('.cm-live-math-block')!;
+    expect(mathBlock.querySelector('.cm-live-math-number')).toBeNull();
+    expect(mathBlock.querySelector('annotation')?.textContent).toBe('x^2');
+    expect(view.contentDOM.querySelector('.cm-live-directive-header-warning .cm-live-directive-period')?.textContent).toBe('');
+    expect(view.contentDOM.querySelector('.cm-live-footnote-num')?.textContent).toBe('1. ');
+
+    select(view, doc.indexOf('[^n1]:'));
+    expect(view.contentDOM.querySelector('.cm-live-footnote-num')).toBeNull();
+    expect(view.contentDOM.textContent).toContain('[^n1]:');
+  });
+
+  it('renders frontmatter below # Title, syncs abstract citation order, shows References, and toggles cleanly with rawMode', () => {
+    const onChangeMetadata = vi.fn();
+    const metadata = {
+      title: 'Parity Paper',
+      authors: [{ name: 'Ada Lovelace', affiliation: 'Analytical Engine Lab', email: 'ada@example.org', corresponding: true }],
+      date: '2026-12-09',
+      abstract: 'Abstract cites [@alpha] with $E=mc^2$.',
+      keywords: [],
+      bibliographyStyle: 'numeric' as const,
+    };
+    const body = '# Parity Paper\n\nBody cites [@beta.2024/data+test:_-].\n';
+    const editor = mountEditor(body, {
+      metadata,
+      bibliographyStyle: 'numeric',
+      onChangeMetadata,
+    });
+    const { container, view } = editor;
+
+    // Frontmatter is portaled into the CodeMirror slot immediately below `# Parity Paper`
+    const slot = view.contentDOM.querySelector('.cm-live-frontmatter-slot');
+    expect(slot).not.toBeNull();
+    expect(slot?.textContent).toContain('Ada Lovelace†');
+    expect(slot?.textContent).toContain('Analytical Engine Lab');
+    expect(slot?.querySelector<HTMLInputElement>('.zen-date-input')?.value).toBe('2026-12-09');
+    expect(slot?.querySelector('.zen-abstract .pv-citation')?.textContent).toBe('[1]');
+    expect(slot?.querySelector('.zen-abstract .katex')).not.toBeNull();
+
+    // Body citation is numbered [2] because Abstract cited [1]
+    expect(view.contentDOM.querySelector('.cm-live-chip-citation')?.textContent).toBe('[2]');
+
+    // References footer shows [1] alpha then [2] beta
+    const refItems = Array.from(container.querySelectorAll('.zen-references li'));
+    expect(refItems).toHaveLength(2);
+    expect(refItems[0].textContent).toMatch(/^\[1\].*Smith/);
+    expect(refItems[1].textContent).toMatch(/^\[2\].*Jones/);
+
+    // Toggling rawMode moves frontmatter outside CodeMirror without losing it
+    editor.update({ rawMode: true });
+    expect(view.contentDOM.querySelector('.cm-live-frontmatter-slot')).toBeNull();
+    expect(container.querySelector('.zen-frontmatter')?.textContent).toContain('Ada Lovelace†');
+
+    // Returning to live mode puts frontmatter back below `# Parity Paper`
+    editor.update({ rawMode: false });
+    expect(view.contentDOM.querySelector('.cm-live-frontmatter-slot .zen-frontmatter')).not.toBeNull();
+  });
 });
 
 describe('academic autocomplete', () => {

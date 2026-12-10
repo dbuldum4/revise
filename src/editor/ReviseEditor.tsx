@@ -1,4 +1,5 @@
-import React, { useImperativeHandle, useLayoutEffect, useMemo, useRef } from 'react';
+import React, { useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Compartment, EditorState, Transaction, type TransactionSpec } from '@codemirror/state';
 import {
   drawSelection,
@@ -11,10 +12,21 @@ import {
 import { defaultKeymap, history, historyKeymap, indentWithTab, isolateHistory } from '@codemirror/commands';
 import { markdown } from '@codemirror/lang-markdown';
 import { searchKeymap, highlightSelectionMatches } from '@codemirror/search';
-import type { BibEntry, LocalAsset } from '../types/document';
+import type { BibEntry, LocalAsset, PaperMetadata } from '../types/document';
+import {
+  getCitedBibEntries,
+  mergeAbstractIntoParsed,
+  type ParsedDocument,
+} from '../core/parser';
 import { createAcademicAutocomplete } from './latexAutocomplete';
 import { reviseEditorTheme, reviseHighlightStyle } from './editorTheme';
-import { createLivePreviewExtension, setLivePreviewContext, type LivePreviewContext } from './livePreviewPlugin';
+import {
+  createLivePreviewExtension,
+  parsedDocumentField,
+  setLivePreviewContext,
+  type LivePreviewContext,
+} from './livePreviewPlugin';
+import { PaperFrontmatter, PaperReferencesFooter } from './PaperCanvasSections';
 
 export interface ReviseEditorHandle {
   focus: () => void;
@@ -25,12 +37,15 @@ export interface ReviseEditorHandle {
 interface ReviseEditorProps {
   documentId: string;
   body: string;
+  metadata?: PaperMetadata;
   bibliographyStyle: 'authoryear' | 'numeric';
   bibEntries: BibEntry[];
   assets: LocalAsset[];
   fontSizePx: number;
   rawMode: boolean;
   onChangeBody: (nextBody: string) => void;
+  onChangeMetadata?: (patch: Partial<PaperMetadata>) => void;
+  onOpenBibtex?: () => void;
   onDropImageFile: (file: File) => Promise<string | null>;
 }
 
@@ -71,12 +86,15 @@ export const ReviseEditor = React.forwardRef<ReviseEditorHandle, ReviseEditorPro
     {
       documentId,
       body,
+      metadata,
       bibliographyStyle,
       bibEntries,
       assets,
       fontSizePx,
       rawMode,
       onChangeBody,
+      onChangeMetadata,
+      onOpenBibtex,
       onDropImageFile,
     },
     ref,
@@ -90,21 +108,38 @@ export const ReviseEditor = React.forwardRef<ReviseEditorHandle, ReviseEditorPro
     const onChangeBodyRef = useRef(onChangeBody);
     const onDropImageRef = useRef(onDropImageFile);
     const isExternalSyncRef = useRef(false);
+    const hasMetadata = metadata !== undefined;
+    const hasMetadataRef = useRef(hasMetadata);
+    const [parsedBody, setParsedBody] = useState<ParsedDocument | null>(null);
+
+    const frontmatterHost = useMemo(
+      () => (typeof document !== 'undefined' ? document.createElement('div') : null),
+      [],
+    );
 
     useLayoutEffect(() => {
       bibRef.current = bibEntries;
       onChangeBodyRef.current = onChangeBody;
       onDropImageRef.current = onDropImageFile;
-    }, [bibEntries, onChangeBody, onDropImageFile]);
+      hasMetadataRef.current = hasMetadata;
+    }, [bibEntries, onChangeBody, onDropImageFile, hasMetadata]);
 
     const bibMap = useMemo(() => new Map(bibEntries.map((b) => [b.key, b])), [bibEntries]);
     const assetMap = useMemo(
       () => new Map(assets.filter((a) => a.documentId === documentId).map((a) => [a.filename, a])),
       [assets, documentId],
     );
-    const previewContext = useMemo(
-      () => ({ bibMap, bibliographyStyle, assets: assetMap, rawMode }),
-      [bibMap, bibliographyStyle, assetMap, rawMode],
+    const abstractText = metadata?.abstract;
+    const previewContext = useMemo<LivePreviewContext>(
+      () => ({
+        bibMap,
+        bibliographyStyle,
+        assets: assetMap,
+        rawMode,
+        abstract: abstractText,
+        frontmatterHost: hasMetadata ? frontmatterHost : null,
+      }),
+      [bibMap, bibliographyStyle, assetMap, rawMode, abstractText, hasMetadata, frontmatterHost],
     );
 
     const wrapSelectionCmd = (before: string, after: string, fallbackText = '') => {
@@ -225,6 +260,9 @@ export const ReviseEditor = React.forwardRef<ReviseEditorHandle, ReviseEditorPro
         formatKeymap,
         EditorView.updateListener.of((update) => {
           if (!update.docChanged) return;
+          if (hasMetadataRef.current) {
+            setParsedBody(update.state.field(parsedDocumentField));
+          }
           if (isExternalSyncRef.current) {
             pendingImages.clear();
             return;
@@ -284,7 +322,11 @@ export const ReviseEditor = React.forwardRef<ReviseEditorHandle, ReviseEditorPro
             createLivePreviewExtension(previewContext),
             mountedExtensions.of(extensions),
             keymap.of([indentWithTab, ...defaultKeymap, ...historyKeymap, ...searchKeymap]),
-            placeholder('# Title\n\nStart writing with $math$, $$equations$$, and [@citations]…'),
+            placeholder(
+              hasMetadataRef.current
+                ? 'Start writing with $math$, $$equations$$, and [@citations]…'
+                : '# Title\n\nStart writing with $math$, $$equations$$, and [@citations]…',
+            ),
           ],
         });
       }
@@ -293,6 +335,9 @@ export const ReviseEditor = React.forwardRef<ReviseEditorHandle, ReviseEditorPro
       viewRef.current = view;
       mountedDocumentRef.current = documentId;
       previewContextRef.current = previewContext;
+      if (hasMetadataRef.current) {
+        setParsedBody(view.state.field(parsedDocumentField));
+      }
       canvas.scrollTop = cached?.scrollTop ?? 0;
       view.scrollDOM.scrollTop = cached?.editorScrollTop ?? 0;
 
@@ -333,6 +378,33 @@ export const ReviseEditor = React.forwardRef<ReviseEditorHandle, ReviseEditorPro
       }
     }, [body, documentId, previewContext]);
 
+    const combinedContent = useMemo(
+      () => (metadata && parsedBody ? mergeAbstractIntoParsed(parsedBody, metadata.abstract) : null),
+      [metadata, parsedBody],
+    );
+    const citedEntries = useMemo(
+      () => (combinedContent ? getCitedBibEntries(combinedContent.parsed.citedKeys, bibMap) : []),
+      [combinedContent, bibMap],
+    );
+
+    const hasBodyTitle = Boolean(parsedBody?.titleLine !== undefined);
+    const portalFrontmatter = Boolean(metadata && hasBodyTitle && !rawMode && frontmatterHost);
+    const frontmatterNode =
+      metadata && combinedContent ? (
+        <PaperFrontmatter
+          documentId={documentId}
+          metadata={metadata}
+          showTitle={!hasBodyTitle}
+          parsed={combinedContent.parsed}
+          abstractInlineNodes={combinedContent.abstractInlineNodes}
+          bibMap={bibMap}
+          bibliographyStyle={bibliographyStyle}
+          assets={assetMap}
+          onChangeMetadata={onChangeMetadata}
+          onFocusBody={() => viewRef.current?.focus()}
+        />
+      ) : null;
+
     return (
       <div
         ref={canvasRef}
@@ -346,7 +418,19 @@ export const ReviseEditor = React.forwardRef<ReviseEditorHandle, ReviseEditorPro
         }}
       >
         <div className="revise-zen-column">
+          {frontmatterNode && !portalFrontmatter && frontmatterNode}
           <div ref={mountRef} className="revise-codemirror-host" />
+          {frontmatterNode &&
+            portalFrontmatter &&
+            frontmatterHost &&
+            createPortal(frontmatterNode, frontmatterHost)}
+          {metadata && combinedContent && (
+            <PaperReferencesFooter
+              citedEntries={citedEntries}
+              bibliographyStyle={bibliographyStyle}
+              onOpenBibtex={onOpenBibtex}
+            />
+          )}
         </div>
       </div>
     );
