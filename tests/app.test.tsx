@@ -861,4 +861,98 @@ describe('Preview rendering and export controls', () => {
       else Reflect.deleteProperty(navigator, 'clipboard');
     }
   });
+
+  it('routes Electron edit and format menu actions to CodeMirror and falls back to native inputs in modals', async () => {
+    mockBoot([paper('one', 'First Paper', 'hello world')]);
+    const nativeEdit = vi.fn().mockResolvedValue(undefined);
+    let menuAction!: (action: string) => void;
+    vi.stubGlobal('reviseDesktop', {
+      isElectron: true,
+      platform: 'darwin',
+      nativeEdit,
+      onMenuAction: (handler: typeof menuAction) => {
+        menuAction = handler;
+        return () => {};
+      },
+    });
+    render(<App />);
+    await screen.findByRole('button', { name: 'Preview' });
+
+    const view = editor();
+    act(() => {
+      const start = view.state.doc.toString().indexOf('hello');
+      view.dispatch({ selection: { anchor: start, head: start + 5 } });
+    });
+
+    // Format Bold, then Undo & Redo via menu action (CodeMirror history)
+    act(() => menuAction('format-bold'));
+    expect(editor().state.doc.toString()).toContain('**hello**');
+    act(() => menuAction('edit-undo'));
+    expect(editor().state.doc.toString()).not.toContain('**hello**');
+    act(() => menuAction('edit-redo'));
+    expect(editor().state.doc.toString()).toContain('**hello**');
+
+    // Select All via menu action selects entire CodeMirror document
+    act(() => menuAction('edit-select-all'));
+    expect(editor().state.selection.main).toMatchObject({
+      anchor: 0,
+      head: editor().state.doc.length,
+    });
+    expect(nativeEdit).not.toHaveBeenCalled();
+
+    // Inline math via Cmd+M menu action works (not hijacked by minimize)
+    act(() => {
+      const start = editor().state.doc.toString().indexOf('world');
+      editor().dispatch({ selection: { anchor: start, head: start + 5 } });
+    });
+    act(() => menuAction('format-inline-math'));
+    expect(editor().state.doc.toString()).toContain('$world$');
+
+    // Find menu action opens CodeMirror search panel
+    act(() => menuAction('edit-find'));
+    expect(document.querySelector('.cm-search')).not.toBeNull();
+
+    // When a modal input is focused, edit-undo/redo delegate to nativeEdit and edit-select-all selects the input
+    act(() => menuAction('open-details'));
+    const dateInput = screen.getByLabelText('Date') as HTMLInputElement;
+    dateInput.focus();
+    const selectSpy = vi.spyOn(dateInput, 'select');
+    act(() => menuAction('edit-select-all'));
+    expect(selectSpy).toHaveBeenCalledOnce();
+    act(() => menuAction('edit-undo'));
+    act(() => menuAction('edit-redo'));
+    expect(nativeEdit).toHaveBeenNthCalledWith(1, 'undo');
+    expect(nativeEdit).toHaveBeenNthCalledWith(2, 'redo');
+  });
+
+  it('guards modifier combinations so Shift+K, Shift+E, and macOS Ctrl+K/Ctrl+E do not hijack editor shortcuts', async () => {
+    mockBoot([paper('one', 'First Paper', 'Draft text.')]);
+    vi.stubGlobal('reviseDesktop', {
+      isElectron: true,
+      platform: 'darwin',
+      onMenuAction: () => () => {},
+    });
+    render(<App />);
+    await screen.findByRole('button', { name: 'Preview' });
+
+    // Cmd+Shift+K and Cmd+Shift+E should NOT open Command Palette or Export
+    fireEvent.keyDown(window, { key: 'k', metaKey: true, shiftKey: true });
+    fireEvent.keyDown(window, { key: 'e', metaKey: true, shiftKey: true });
+    // On macOS, Ctrl+K / Ctrl+E are Emacs editing shortcuts and must NOT open Palette or Export
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+    fireEvent.keyDown(window, { key: 'e', ctrlKey: true });
+    expect(screen.queryByRole('dialog')).toBeNull();
+
+    // Cmd+, opens Local Storage; Cmd+\ toggles raw mode; Cmd+Shift+I opens Document Details on macOS
+    fireEvent.keyDown(window, { key: ',', metaKey: true });
+    expect(screen.getByRole('dialog', { name: 'Local Storage & Privacy' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+
+    fireEvent.keyDown(window, { key: 'i', metaKey: true, shiftKey: true });
+    expect(screen.getByRole('dialog', { name: 'Document Details' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+
+    fireEvent.keyDown(window, { key: '\\', metaKey: true });
+    expect(openMore().getByRole('button', { name: 'Live LaTeX Mode' })).toBeTruthy();
+  });
 });

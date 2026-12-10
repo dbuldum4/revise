@@ -94,9 +94,8 @@ function sendMenuAction(action: string): void {
   mainWindow?.webContents.send('revise:menu-action', action);
 }
 
-function buildAppMenu(): void {
-  const isMac = process.platform === 'darwin';
-  const template: MenuItemConstructorOptions[] = [
+export function buildAppMenuTemplate(isMac = process.platform === 'darwin'): MenuItemConstructorOptions[] {
+  return [
     ...(isMac
       ? [
           {
@@ -106,6 +105,7 @@ function buildAppMenu(): void {
               { type: 'separator' as const },
               {
                 label: 'Local Storage & Privacy…',
+                accelerator: 'CmdOrCtrl+,',
                 click: () => sendMenuAction('open-storage'),
               },
               { type: 'separator' as const },
@@ -133,6 +133,11 @@ function buildAppMenu(): void {
           accelerator: 'CmdOrCtrl+O',
           click: () => sendMenuAction('import-markdown'),
         },
+        {
+          label: 'Save Locally',
+          accelerator: 'CmdOrCtrl+S',
+          click: () => sendMenuAction('save-document'),
+        },
         { type: 'separator' },
         {
           label: 'Document Details & BibTeX…',
@@ -152,6 +157,7 @@ function buildAppMenu(): void {
         { type: 'separator' },
         {
           label: 'Local Storage & Backups…',
+          ...(isMac ? {} : { accelerator: 'CmdOrCtrl+,' }),
           click: () => sendMenuAction('open-storage'),
         },
         { type: 'separator' },
@@ -161,13 +167,71 @@ function buildAppMenu(): void {
     {
       label: 'Edit',
       submenu: [
-        { role: 'undo' },
-        { role: 'redo' },
+        // Route undo, redo, and selectAll through the renderer so CodeMirror 6 handles its own state
+        // while native inputs/textareas still fall back to Chromium's webContents commands.
+        {
+          label: 'Undo',
+          accelerator: 'CmdOrCtrl+Z',
+          click: () => sendMenuAction('edit-undo'),
+        },
+        {
+          label: 'Redo',
+          accelerator: isMac ? 'Cmd+Shift+Z' : 'Ctrl+Y',
+          click: () => sendMenuAction('edit-redo'),
+        },
         { type: 'separator' },
         { role: 'cut' },
         { role: 'copy' },
         { role: 'paste' },
-        { role: 'selectAll' },
+        ...(isMac ? [{ role: 'pasteAndMatchStyle' as const }] : []),
+        { role: 'delete' },
+        {
+          label: 'Select All',
+          accelerator: 'CmdOrCtrl+A',
+          click: () => sendMenuAction('edit-select-all'),
+        },
+        { type: 'separator' },
+        {
+          label: 'Find…',
+          accelerator: 'CmdOrCtrl+F',
+          click: () => sendMenuAction('edit-find'),
+        },
+      ],
+    },
+    {
+      label: 'Format',
+      submenu: [
+        {
+          label: 'Bold',
+          accelerator: 'CmdOrCtrl+B',
+          click: () => sendMenuAction('format-bold'),
+        },
+        {
+          label: 'Italic',
+          accelerator: 'CmdOrCtrl+I',
+          click: () => sendMenuAction('format-italic'),
+        },
+        {
+          label: 'Strikethrough',
+          accelerator: 'CmdOrCtrl+Shift+X',
+          click: () => sendMenuAction('format-strikethrough'),
+        },
+        {
+          label: 'Inline Code',
+          accelerator: 'CmdOrCtrl+Shift+E',
+          click: () => sendMenuAction('format-code'),
+        },
+        { type: 'separator' },
+        {
+          label: 'Inline Math ($…$)',
+          accelerator: 'CmdOrCtrl+M',
+          click: () => sendMenuAction('format-inline-math'),
+        },
+        {
+          label: 'Display Equation ($$…$$)',
+          accelerator: 'CmdOrCtrl+Shift+M',
+          click: () => sendMenuAction('format-display-math'),
+        },
       ],
     },
     {
@@ -182,6 +246,16 @@ function buildAppMenu(): void {
           label: 'Typeset Preview',
           accelerator: 'CmdOrCtrl+2',
           click: () => sendMenuAction('mode-preview'),
+        },
+        {
+          label: 'Toggle Typeset Preview',
+          accelerator: 'CmdOrCtrl+Shift+P',
+          click: () => sendMenuAction('toggle-preview'),
+        },
+        {
+          label: 'Toggle Raw Markdown',
+          accelerator: 'CmdOrCtrl+\\',
+          click: () => sendMenuAction('toggle-raw'),
         },
         { type: 'separator' },
         {
@@ -200,7 +274,11 @@ function buildAppMenu(): void {
     {
       label: 'Window',
       submenu: [
-        { role: 'minimize' },
+        // Omit the native Cmd+M minimize accelerator so Cmd+M stays bound to inline math.
+        {
+          label: 'Minimize',
+          click: () => mainWindow?.minimize(),
+        },
         { role: 'zoom' },
         ...(isMac
           ? [{ type: 'separator' as const }, { role: 'front' as const }]
@@ -208,8 +286,10 @@ function buildAppMenu(): void {
       ],
     },
   ];
+}
 
-  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+function buildAppMenu(): void {
+  Menu.setApplicationMenu(Menu.buildFromTemplate(buildAppMenuTemplate()));
 }
 
 export function isAllowedRequest(rawUrl: string, dev: boolean, directory = distDirectory): boolean {
@@ -400,6 +480,13 @@ function registerIpcHandlers(): void {
       };
     },
   );
+
+  handleFromApp('revise:native-edit', (command: 'undo' | 'redo' | 'selectAll') => {
+    if (!mainWindow) return;
+    if (command === 'undo') mainWindow.webContents.undo();
+    else if (command === 'redo') mainWindow.webContents.redo();
+    else if (command === 'selectAll') mainWindow.webContents.selectAll();
+  });
 
   handleFromApp('revise:print-to-pdf', async (defaultName: string) => {
     if (!mainWindow) return { saved: false };

@@ -85,6 +85,21 @@ function normalizeDocument(doc: PaperDocument): PaperDocument {
   return { ...doc, metadata: normalizeMetadata(doc.metadata) };
 }
 
+function isMacPlatform(): boolean {
+  if (typeof window !== 'undefined' && window.reviseDesktop?.platform) {
+    return window.reviseDesktop.platform === 'darwin';
+  }
+  if (typeof navigator !== 'undefined') {
+    return /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
+  }
+  return false;
+}
+
+function formatShortcut(mac: boolean, key: string, shift = false): string {
+  if (mac) return `⌘${shift ? '⇧' : ''}${key}`;
+  return `Ctrl+${shift ? 'Shift+' : ''}${key}`;
+}
+
 type RecoveryAction = { label: string; run: () => void };
 
 function RecoveryDialog({ name, onClose }: { name: string; onClose: () => void }) {
@@ -775,18 +790,46 @@ const AppShell: React.FC = () => {
         return;
       }
 
-      if (!e.metaKey && !e.ctrlKey) return;
+      const mac = isMacPlatform();
+      const hasPrimaryMod = mac
+        ? e.metaKey && !e.ctrlKey && !e.altKey
+        : (e.ctrlKey || e.metaKey) && !e.altKey;
+      if (!hasPrimaryMod) return;
+
       const key = e.key.toLowerCase();
-      if (key !== 'k' && key !== 'e' && key !== 's' && !(key === 'p' && e.shiftKey)) return;
+      const isPlainShortcut =
+        !e.shiftKey &&
+        (key === 'k' || key === 'e' || key === 's' || key === 'p' || key === 'o' || key === ',' || key === '\\');
+      const isShiftShortcut =
+        e.shiftKey &&
+        (key === 'p' || (key === 'i' && (mac || Boolean(window.reviseDesktop?.isElectron))));
+      if (!isPlainShortcut && !isShiftShortcut) return;
+
       e.preventDefault();
       if (modal || restoringVault.current) return;
+
+      if (e.shiftKey) {
+        if (key === 'p') {
+          setViewMode((m) => (m === 'write' ? 'preview' : 'write'));
+          closeMenu();
+        } else if (key === 'i') {
+          openModal('document');
+        }
+        return;
+      }
 
       if (key === 'k') {
         openModal('palette');
       } else if (key === 'e') {
         openModal('export');
       } else if (key === 'p') {
-        setViewMode((m) => (m === 'write' ? 'preview' : 'write'));
+        void handlePrintPdf();
+      } else if (key === 'o') {
+        void handleOpenMarkdown();
+      } else if (key === ',') {
+        openModal('storage');
+      } else if (key === '\\') {
+        setRawMode((v) => !v);
         closeMenu();
       } else {
         void persistDocument(activeDoc, true)?.then(() => notify('Saved locally'), () => {});
@@ -794,12 +837,56 @@ const AppShell: React.FC = () => {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeDoc, closeMenu, menuOpen, modal, notify, openModal, persistDocument, viewMode]);
+  }, [
+    activeDoc,
+    closeMenu,
+    handleOpenMarkdown,
+    handlePrintPdf,
+    menuOpen,
+    modal,
+    notify,
+    openModal,
+    persistDocument,
+    viewMode,
+  ]);
 
   useEffect(() => {
     if (!window.reviseDesktop?.onMenuAction) return;
+    const runEditAction = (command: 'undo' | 'redo' | 'selectAll') => {
+      const active = document.activeElement;
+      const inNativeInput =
+        active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement;
+      if (!modal && viewMode === 'write' && editorRef.current && !inNativeInput) {
+        if (command === 'undo') editorRef.current.undo();
+        else if (command === 'redo') editorRef.current.redo();
+        else editorRef.current.selectAll();
+        return;
+      }
+      if (command === 'selectAll' && inNativeInput) {
+        active.select();
+        return;
+      }
+      if (window.reviseDesktop?.nativeEdit) {
+        void window.reviseDesktop.nativeEdit(command);
+      } else {
+        document.execCommand?.(command);
+      }
+    };
+
     return window.reviseDesktop.onMenuAction((action) => {
       if (restoringVault.current || !activeDoc) return;
+      if (action === 'edit-undo') {
+        runEditAction('undo');
+        return;
+      }
+      if (action === 'edit-redo') {
+        runEditAction('redo');
+        return;
+      }
+      if (action === 'edit-select-all') {
+        runEditAction('selectAll');
+        return;
+      }
       if (modal && action !== 'new-document' && action !== 'import-markdown') return;
       switch (action) {
         case 'new-document':
@@ -807,6 +894,9 @@ const AppShell: React.FC = () => {
           break;
         case 'import-markdown':
           void handleOpenMarkdown();
+          break;
+        case 'save-document':
+          void persistDocument(activeDoc, true)?.then(() => notify('Saved locally'), () => {});
           break;
         case 'open-export':
           openModal('export');
@@ -829,11 +919,51 @@ const AppShell: React.FC = () => {
         case 'mode-preview':
           setViewMode('preview');
           break;
+        case 'toggle-preview':
+          setViewMode((m) => (m === 'write' ? 'preview' : 'write'));
+          closeMenu();
+          break;
+        case 'toggle-raw':
+          setRawMode((v) => !v);
+          closeMenu();
+          break;
+        case 'edit-find':
+          if (viewMode === 'write') editorRef.current?.openSearch();
+          break;
+        case 'format-bold':
+          if (viewMode === 'write') editorRef.current?.wrapSelection('**', '**', 'bold');
+          break;
+        case 'format-italic':
+          if (viewMode === 'write') editorRef.current?.wrapSelection('*', '*', 'emphasis');
+          break;
+        case 'format-strikethrough':
+          if (viewMode === 'write') editorRef.current?.wrapSelection('~~', '~~', 'strikethrough');
+          break;
+        case 'format-code':
+          if (viewMode === 'write') editorRef.current?.wrapSelection('`', '`', 'code');
+          break;
+        case 'format-inline-math':
+          if (viewMode === 'write') editorRef.current?.wrapSelection('$', '$', 'x');
+          break;
+        case 'format-display-math':
+          if (viewMode === 'write') editorRef.current?.insertSnippet('\n$$\n\n$$\n', 4);
+          break;
         default:
           break;
       }
     });
-  }, [activeDoc, handleNewDocument, handleOpenMarkdown, handlePrintPdf, modal, openModal]);
+  }, [
+    activeDoc,
+    closeMenu,
+    handleNewDocument,
+    handleOpenMarkdown,
+    handlePrintPdf,
+    modal,
+    notify,
+    openModal,
+    persistDocument,
+    viewMode,
+  ]);
 
   const bibEntries = useMemo(
     () => (activeDoc ? parseBibtex(activeDoc.bibtex) : []),
@@ -845,44 +975,51 @@ const AppShell: React.FC = () => {
     [documents, activeDocId],
   );
 
+  const isMac = isMacPlatform();
+
   const paletteCommands = useMemo<PaletteCommand[]>(() => {
+    const isDesktop = typeof window !== 'undefined' && Boolean(window.reviseDesktop?.isElectron);
     const cmds: PaletteCommand[] = [
       {
         id: 'preview',
         category: 'View',
         label: viewMode === 'write' ? 'Open Typeset LaTeX Preview' : 'Return to Editor',
-        shortcut: '⌘⇧P',
+        shortcut: formatShortcut(isMac, 'P', true),
         run: () => setViewMode((m) => (m === 'write' ? 'preview' : 'write')),
       },
       {
         id: 'export',
         category: 'Export',
         label: 'Export LaTeX (.tex / .zip), Markdown, or PDF',
-        shortcut: '⌘E',
+        shortcut: formatShortcut(isMac, 'E'),
         run: () => openModal('export'),
       },
       {
         id: 'details',
         category: 'Document',
         label: 'Document Details, Authors, Abstract, BibTeX & Snapshots',
+        shortcut: isMac || isDesktop ? formatShortcut(isMac, 'I', true) : undefined,
         run: () => openModal('document'),
       },
       {
         id: 'storage',
         category: 'Storage',
         label: 'Local Storage Layers, Disk Folder Sync & Vault Backup',
+        shortcut: formatShortcut(isMac, ','),
         run: () => openModal('storage'),
       },
       {
         id: 'new',
         category: 'File',
         label: 'New Blank Document',
+        shortcut: isDesktop ? formatShortcut(isMac, 'N') : undefined,
         run: handleNewDocument,
       },
       {
         id: 'open',
         category: 'File',
         label: 'Open Local .md File…',
+        shortcut: formatShortcut(isMac, 'O'),
         run: () => void handleOpenMarkdown(),
       },
       ...otherDocuments.map((doc) => ({
@@ -901,6 +1038,7 @@ const AppShell: React.FC = () => {
         id: 'raw',
         category: 'Editor',
         label: rawMode ? 'Enable Live LaTeX Rendering' : 'Show Raw Markdown Source',
+        shortcut: formatShortcut(isMac, '\\'),
         run: () => setRawMode((v) => !v),
       },
       {
@@ -925,7 +1063,7 @@ const AppShell: React.FC = () => {
         id: 'ins-eq',
         category: 'Insert',
         label: 'Insert Numbered Display Equation',
-        shortcut: '⌘⇧M',
+        shortcut: formatShortcut(isMac, 'M', true),
         run: () =>
           insertSnippet('\n$$\n\\label{eq:new}\n$$\n', 4),
       },
@@ -954,6 +1092,7 @@ const AppShell: React.FC = () => {
     ];
     return cmds;
   }, [
+    isMac,
     viewMode,
     rawMode,
     prefs.colorScheme,
@@ -1025,7 +1164,7 @@ const AppShell: React.FC = () => {
               type="button"
               className="ghost-btn"
               onClick={() => setViewMode('preview')}
-              title="Typeset Preview (⌘⇧P)"
+              title={`Typeset Preview (${formatShortcut(isMac, 'P', true)})`}
             >
               <Eye size={14} />
               <span>Preview</span>
@@ -1035,7 +1174,7 @@ const AppShell: React.FC = () => {
               type="button"
               className="ghost-btn"
               onClick={(event) => openModal('export', event.currentTarget)}
-              title="Export LaTeX / Markdown / PDF (⌘E)"
+              title={`Export LaTeX / Markdown / PDF (${formatShortcut(isMac, 'E')})`}
             >
               <Download size={14} />
               <span>Export</span>
@@ -1167,7 +1306,7 @@ const AppShell: React.FC = () => {
                   >
                     <Command size={13} />
                     <span>Command Palette</span>
-                    <span className="zen-menu-kbd">⌘K</span>
+                    <span className="zen-menu-kbd">{formatShortcut(isMac, 'K')}</span>
                   </button>
                 </div>
               )}

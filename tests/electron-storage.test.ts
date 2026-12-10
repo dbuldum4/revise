@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { isAllowedRequest, resolveSafeInsideFolder } from '../electron/main';
+import { buildAppMenuTemplate, isAllowedRequest, resolveSafeInsideFolder } from '../electron/main';
 
 const desktop = vi.hoisted(() => ({
   configDirectory: '',
@@ -16,6 +16,10 @@ const desktop = vi.hoisted(() => ({
 const webContents = vi.hoisted(() => ({
   mainFrame: desktop.frame,
   setWindowOpenHandler: vi.fn(),
+  send: vi.fn(),
+  undo: vi.fn(),
+  redo: vi.fn(),
+  selectAll: vi.fn(),
   on: (name: string, callback: (event: unknown) => void) => desktop.navigation.set(name, callback),
 }));
 
@@ -152,5 +156,42 @@ describe('Electron storage IPC', () => {
     navigation({ preventDefault, isMainFrame: false, url: desktop.frame.url });
     navigation({ preventDefault, isMainFrame: true, url: 'about:blank' });
     expect(preventDefault).toHaveBeenCalledTimes(2);
+  });
+
+  it('routes menu undo/redo/selectAll/find/format through IPC and avoids stealing Cmd+M', async () => {
+    const macMenu = buildAppMenuTemplate(true);
+    const editSubmenu = macMenu.find((item) => item.label === 'Edit')?.submenu as Array<{ label?: string; role?: string; accelerator?: string; click?: () => void }>;
+    const formatSubmenu = macMenu.find((item) => item.label === 'Format')?.submenu as Array<{ label?: string; accelerator?: string; click?: () => void }>;
+    const windowSubmenu = macMenu.find((item) => item.label === 'Window')?.submenu as Array<{ label?: string; role?: string; accelerator?: string }>;
+    const viewSubmenu = macMenu.find((item) => item.label === 'View')?.submenu as Array<{ label?: string; accelerator?: string }>;
+    const fileSubmenu = macMenu.find((item) => item.label === 'File')?.submenu as Array<{ label?: string; accelerator?: string }>;
+
+    // Must not use native undo/redo/selectAll roles that bypass CodeMirror 6
+    expect(editSubmenu.some((item) => item.role === 'undo' || item.role === 'redo' || item.role === 'selectAll')).toBe(false);
+    expect(editSubmenu.find((item) => item.label === 'Undo')?.accelerator).toBe('CmdOrCtrl+Z');
+    expect(editSubmenu.find((item) => item.label === 'Redo')?.accelerator).toBe('Cmd+Shift+Z');
+    expect(editSubmenu.find((item) => item.label === 'Select All')?.accelerator).toBe('CmdOrCtrl+A');
+    expect(editSubmenu.find((item) => item.label === 'Find…')?.accelerator).toBe('CmdOrCtrl+F');
+
+    // Window menu must not claim Cmd+M via role: 'minimize' so inline math works
+    expect(windowSubmenu.some((item) => item.role === 'minimize')).toBe(false);
+    expect(formatSubmenu.find((item) => item.accelerator === 'CmdOrCtrl+M')?.label).toContain('Inline Math');
+    expect(formatSubmenu.find((item) => item.accelerator === 'CmdOrCtrl+Shift+M')?.label).toContain('Display Equation');
+    expect(fileSubmenu.find((item) => item.accelerator === 'CmdOrCtrl+S')?.label).toBe('Save Locally');
+    expect(viewSubmenu.find((item) => item.accelerator === 'CmdOrCtrl+Shift+P')?.label).toBe('Toggle Typeset Preview');
+    expect(viewSubmenu.find((item) => item.accelerator === 'CmdOrCtrl+\\')?.label).toBe('Toggle Raw Markdown');
+
+    // Clicking Edit -> Undo sends IPC menu action and native-edit IPC forwards allowed commands only
+    webContents.send.mockClear();
+    editSubmenu.find((item) => item.label === 'Undo')?.click?.();
+    expect(webContents.send).toHaveBeenCalledWith('revise:menu-action', 'edit-undo');
+
+    await invoke('native-edit', 'undo');
+    await invoke('native-edit', 'redo');
+    await invoke('native-edit', 'selectAll');
+    await invoke('native-edit', 'unknown');
+    expect(webContents.undo).toHaveBeenCalledOnce();
+    expect(webContents.redo).toHaveBeenCalledOnce();
+    expect(webContents.selectAll).toHaveBeenCalledOnce();
   });
 });
