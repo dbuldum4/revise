@@ -861,4 +861,63 @@ describe('Preview rendering and export controls', () => {
       else Reflect.deleteProperty(navigator, 'clipboard');
     }
   });
+
+  it('maintains Write/Preview content parity for blank title, date, authors, abstract, inline title math, and references', async () => {
+    const doc = createBlankDocument({ id: 'parity-doc', slug: 'parity-doc' });
+    doc.bibtex = '@article{smith2024, title={Unified Views}, author={Smith, Alex}, year={2024}}';
+    mockBoot([doc]);
+    render(<App />);
+
+    // Blank document shows editable Title and Date directly on the Write canvas (matching Preview)
+    const titleInput = (await screen.findByRole('textbox', { name: 'Paper title' })) as HTMLTextAreaElement;
+    expect(titleInput.value).toBe('Untitled');
+    const dateInput = screen.getByRole('textbox', { name: 'Paper date' }) as HTMLInputElement;
+    expect(dateInput.value).toBe(doc.metadata.date);
+
+    // Edit title, date, add author, and add abstract directly in Write mode
+    fireEvent.change(titleInput, { target: { value: 'Direct Canvas Title' } });
+    fireEvent.change(dateInput, { target: { value: 'December 2026' } });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Author' }));
+    fireEvent.change(screen.getByRole('textbox', { name: 'Author name' }), { target: { value: 'Grace Hopper' } });
+    fireEvent.change(screen.getByRole('textbox', { name: 'Author affiliation' }), { target: { value: 'Yale University' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Done' }));
+    expect(screen.getByText('Grace Hopper')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Abstract' }));
+    const abstractInput = screen.getByRole('textbox', { name: 'Paper abstract' });
+    fireEvent.change(abstractInput, { target: { value: 'We prove $a^2 + b^2 = c^2$ [@smith2024].' } });
+    fireEvent.blur(abstractInput);
+
+    // Abstract renders KaTeX & citation live on the Write canvas, and References appears at the bottom
+    expect(document.querySelector('.zen-abstract .katex')).not.toBeNull();
+    expect(document.querySelector('.zen-abstract .pv-citation')?.textContent).toBe('(Smith, 2024)');
+    const writeRefs = within(document.querySelector<HTMLElement>('.zen-references')!).getAllByRole('listitem');
+    expect(writeRefs[0].textContent).toContain('Unified Views');
+
+    // Clicking Edit BibTeX from Write canvas opens Document Details directly on the BibTeX tab
+    fireEvent.click(screen.getByRole('button', { name: 'Edit BibTeX' }));
+    const dialog = within(screen.getByRole('dialog', { name: 'Document Details' }));
+    expect(dialog.getByRole('tab', { name: /BibTeX/ }).getAttribute('aria-selected')).toBe('true');
+    fireEvent.click(dialog.getByRole('button', { name: 'Close' }));
+
+    // Switching to Preview shows the exact same Title, Author, Date, Abstract, and References
+    fireEvent.click(screen.getByRole('button', { name: 'Preview' }));
+    expect(screen.getByRole('heading', { name: 'Direct Canvas Title' })).toBeTruthy();
+    expect(screen.getByText('Grace Hopper')).toBeTruthy();
+    expect(screen.getByText('Yale University')).toBeTruthy();
+    expect(screen.getByText('December 2026')).toBeTruthy();
+    expect(document.querySelector('.sheet-abstract .katex')).not.toBeNull();
+    expect(document.querySelector('.pv-references')?.textContent).toContain('Unified Views');
+
+    // Return to Write and type `# Title with $x^2$` in body -> renders math in both Write and Preview
+    fireEvent.click(screen.getByRole('button', { name: 'Write' }));
+    act(() => {
+      editor().dispatch({ changes: { from: 0, insert: '# Title with $x^2$\n\nBody text.' } });
+    });
+    expect(screen.queryByRole('textbox', { name: 'Paper title' })).toBeNull();
+    expect(document.querySelector('.cm-live-frontmatter-slot')).not.toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Preview' }));
+    expect(document.querySelector('.sheet-title .katex')).not.toBeNull();
+  });
 });

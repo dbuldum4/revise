@@ -184,6 +184,256 @@
   min-width: 0;
 }
 
+/* ---------- Write Canvas Paper Frontmatter & References (Preview Parity) ---------- */
+.zen-frontmatter {
+  width: 100%;
+  min-width: 0;
+  font-family: var(--paper-font-body);
+  font-size: var(--editor-font-size, 16px);
+  line-height: var(--paper-line-height, 1.7);
+  color: var(--paper-ink);
+  margin-bottom: 22px;
+  cursor: default;
+}
+
+.cm-live-frontmatter-slot {
+  width: 100%;
+  min-width: 0;
+  white-space: normal;
+  font-size: 1rem;
+  font-size: var(--editor-font-size, 16px);
+}
+
+.zen-title-block {
+  text-align: center;
+  margin-bottom: 6px;
+}
+
+.zen-title-input {
+  display: block;
+  width: 100%;
+  border: none;
+  outline: none;
+  resize: none;
+  overflow: hidden;
+  background: transparent;
+  font-family: var(--font-latex);
+  font-size: 1.92em;
+  line-height: 1.24;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  text-align: center;
+  color: var(--paper-ink-strong);
+  padding: 2px 4px;
+  margin: 0;
+}
+
+.zen-title-input::placeholder {
+  color: var(--ink-faint);
+}
+
+.zen-authors {
+  margin-top: 12px;
+}
+
+.zen-author-card {
+  border: none;
+  background: transparent;
+  padding: 4px 10px;
+  border-radius: 7px;
+  font-family: inherit;
+  font-size: inherit;
+  line-height: 1.45;
+  color: inherit;
+  transition: background 140ms;
+}
+
+.zen-author-card.is-editable {
+  cursor: pointer;
+}
+
+.zen-author-card.is-editable:hover,
+.zen-author-card.is-editable:focus-visible {
+  background: var(--surface-hover);
+  outline: none;
+}
+
+.zen-author-editor {
+  width: min(260px, 100%);
+  padding: 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-elevated);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  text-align: left;
+  font-family: var(--font-ui);
+}
+
+.zen-author-flags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+  padding: 2px 2px 0;
+}
+
+.zen-author-flag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+}
+
+.zen-author-editor-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 2px;
+}
+
+.zen-date-row {
+  text-align: center;
+  margin-top: 10px;
+}
+
+.zen-date-input {
+  max-width: 100%;
+  border: none;
+  border-bottom: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+  font-family: inherit;
+  font-size: inherit;
+  text-align: center;
+  padding: 2px 8px;
+  outline: none;
+  transition: background 140ms, border-color 140ms;
+}
+
+.zen-date-input:hover {
+  background: var(--surface-hover);
+}
+
+.zen-date-input:focus {
+  background: var(--surface-subtle-box);
+  border-bottom-color: var(--accent);
+}
+
+.zen-meta-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+  opacity: 0.24;
+  transition: opacity 220ms var(--ease-hig);
+}
+
+.zen-frontmatter:hover .zen-meta-actions,
+.zen-frontmatter:focus-within .zen-meta-actions {
+  opacity: 1;
+}
+
+.zen-meta-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink-muted);
+  font-family: var(--font-ui);
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 3px 8px;
+  cursor: pointer;
+  transition: background 140ms, color 140ms;
+}
+
+.zen-meta-action:hover,
+.zen-meta-action:focus-visible {
+  background: var(--surface-hover);
+  color: var(--ink-primary);
+  outline: none;
+}
+
+.zen-abstract {
+  margin: 18px clamp(0px, 2vw, 18px) 6px;
+}
+
+.zen-abstract-rendered {
+  padding: 6px 8px;
+  border-radius: 6px;
+  transition: background 140ms;
+}
+
+.zen-abstract-rendered.is-editable {
+  cursor: text;
+}
+
+.zen-abstract-rendered.is-editable:hover {
+  background: var(--surface-subtle-box);
+}
+
+.zen-abstract-input {
+  display: block;
+  width: 100%;
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  background: var(--surface-subtle-box);
+  color: var(--paper-ink);
+  font-family: var(--font-latex);
+  font-size: 0.94em;
+  line-height: 1.62;
+  padding: 8px 10px;
+  resize: none;
+  outline: none;
+}
+
+.zen-abstract-input:focus {
+  border-color: var(--accent);
+}
+
+.zen-references {
+  width: 100%;
+  min-width: 0;
+  font-family: var(--paper-font-body);
+  font-size: var(--editor-font-size, 16px);
+  line-height: 1.54;
+  color: var(--paper-ink);
+  margin-top: 32px;
+  padding-top: 18px;
+  border-top: 1px solid var(--border-subtle);
+  cursor: default;
+}
+
+.zen-references-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.zen-references-head .pv-references-heading {
+  margin: 0;
+}
+
+.zen-references-head .zen-meta-action {
+  opacity: 0.32;
+  transition: opacity 220ms var(--ease-hig), background 140ms, color 140ms;
+}
+
+.zen-references:hover .zen-references-head .zen-meta-action,
+.zen-references:focus-within .zen-references-head .zen-meta-action {
+  opacity: 1;
+}
+
 /* ---------- CodeMirror 6 Live LaTeX-Markdown Typography ---------- */
 
 /* Iconic H1 Title with Classic LaTeX Horizontal Bars */
@@ -192,11 +442,12 @@
   font-size: 1.92em;
   line-height: 1.24;
   font-weight: 700;
+  text-align: center;
   color: var(--paper-ink-strong);
   border-top: 3px solid var(--paper-ink-strong);
   border-bottom: 1px solid var(--paper-ink-strong);
   padding: 18px 2px 16px !important;
-  margin-bottom: 26px !important;
+  margin-bottom: 14px !important;
   letter-spacing: -0.01em;
   overflow-wrap: break-word;
 }
@@ -224,6 +475,12 @@
   font-size: 1.02em;
   font-style: italic;
   padding-top: 14px !important;
+}
+
+.cm-live-h4 {
+  font-size: 1em;
+  font-weight: 600;
+  padding-top: 12px !important;
 }
 
 .cm-live-sec-num {
@@ -565,6 +822,37 @@
 .cm-live-footnote-def {
   font-size: 0.86em;
   color: var(--paper-ink-muted);
+}
+
+.cm-live-footnote-num {
+  font-weight: 700;
+  color: var(--paper-ink-strong);
+  cursor: pointer;
+}
+
+.cm-live-list-bullet {
+  display: inline-block;
+  width: 0.9em;
+  text-align: center;
+  color: var(--paper-ink-muted);
+  cursor: pointer;
+  user-select: none;
+}
+
+.cm-live-list-marker {
+  color: var(--paper-ink-muted);
+}
+
+.cm-live-inline-image {
+  max-width: 100%;
+  height: auto;
+  vertical-align: middle;
+  border-radius: 3px;
+  cursor: pointer;
+}
+
+.cm-live-inline-image-fallback {
+  cursor: pointer;
 }
 
 .cm-live-hr {

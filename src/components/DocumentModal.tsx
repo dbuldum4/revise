@@ -158,7 +158,7 @@ export const DocumentModal: React.FC<DocumentModalProps> = ({
 
               <div className="field-group">
                 <label className="field-label" htmlFor="doc-abstract">
-                  Abstract (used in LaTeX export & Preview)
+                  Abstract
                 </label>
                 <textarea
                   id="doc-abstract"

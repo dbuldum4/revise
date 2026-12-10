@@ -3,8 +3,10 @@ import { ArrowLeft, Download, Printer, SunMedium } from 'lucide-react';
 import type { BibEntry, LocalAsset, PaperDocument } from '../types/document';
 import {
   formatReferenceEntry,
+  getCitedBibEntries,
+  getVisibleAuthors,
+  mergeAbstractIntoParsed,
   parseAcademicMarkdown,
-  parseInlines,
 } from '../core/parser';
 import { InlineList, PreviewAssets, PreviewRenderer } from './PreviewRenderer';
 
@@ -60,42 +62,10 @@ export const PaperPreview: React.FC<PaperPreviewProps> = ({
   onPrintPdf,
 }) => {
   const sheetRef = useRef<HTMLElement>(null);
-  const { parsed, abstractInlineNodes } = useMemo(() => {
-    const body = parseAcademicMarkdown(doc.body);
-    const abstract = {
-      titleModeH1: false,
-      secCounters: [0, 0, 0],
-      appendixMode: false,
-      appendixCounter: 0,
-      eqCounter: 0,
-      figCounter: 0,
-      tabCounter: 0,
-      directiveCounters: new Map(),
-      labels: body.labels,
-      footnotesRaw: new Map(),
-      footnotes: body.footnotes,
-      footnoteOrder: [...body.footnoteOrder],
-      citedKeys: [] as string[],
-      citationOrder: new Map<string, number>(),
-      outline: [],
-      usedDirectives: new Set(),
-      hasMath: false,
-      hasTables: false,
-      hasFigures: false,
-      hasCodeBlocks: false,
-      hasAppendix: false,
-    } satisfies Parameters<typeof parseInlines>[1];
-    const abstractInlineNodes = parseInlines(doc.metadata.abstract || '', abstract);
-    const citedKeys = [...new Set([...abstract.citedKeys, ...body.citedKeys])];
-    return {
-      abstractInlineNodes,
-      parsed: {
-        ...body,
-        citedKeys,
-        citationOrder: new Map(citedKeys.map((key, index) => [key, index + 1])),
-      },
-    };
-  }, [doc.body, doc.metadata.abstract]);
+  const { parsed, abstractInlineNodes } = useMemo(
+    () => mergeAbstractIntoParsed(parseAcademicMarkdown(doc.body), doc.metadata.abstract),
+    [doc.body, doc.metadata.abstract],
+  );
   const bibMap = useMemo(() => new Map(bibEntries.map((b) => [b.key, b])), [bibEntries]);
   const assetMap = useMemo(
     () => new Map(assets.filter((a) => a.documentId === doc.id).map((a) => [a.filename, a])),
@@ -103,10 +73,12 @@ export const PaperPreview: React.FC<PaperPreviewProps> = ({
   );
 
   const bibStyle = doc.metadata.bibliographyStyle || 'authoryear';
-  const effectiveTitle = parsed.documentTitle || doc.metadata.title;
-  const visibleAuthors = doc.metadata.authors.filter(
-    (author) => author.name.trim() || author.affiliation.trim() || author.email?.trim(),
+  const titleBlock = useMemo(
+    () => parsed.blocks.find((block) => block.type === 'heading' && block.isTitle),
+    [parsed.blocks],
   );
+  const effectiveTitle = parsed.documentTitle || doc.metadata.title;
+  const visibleAuthors = useMemo(() => getVisibleAuthors(doc.metadata.authors), [doc.metadata.authors]);
 
   useEffect(() => {
     const preparePrint = () => {
@@ -116,14 +88,10 @@ export const PaperPreview: React.FC<PaperPreviewProps> = ({
     return () => window.removeEventListener('beforeprint', preparePrint);
   }, []);
 
-  const citedEntries = useMemo(() => {
-    const entries: Array<{ entry: BibEntry; number: number }> = [];
-    parsed.citedKeys.forEach((key, idx) => {
-      const e = bibMap.get(key);
-      if (e) entries.push({ entry: e, number: idx + 1 });
-    });
-    return entries;
-  }, [parsed.citedKeys, bibMap]);
+  const citedEntries = useMemo(
+    () => getCitedBibEntries(parsed.citedKeys, bibMap),
+    [parsed.citedKeys, bibMap],
+  );
 
   return (
     <div className="paper-preview-shell">
@@ -187,7 +155,20 @@ export const PaperPreview: React.FC<PaperPreviewProps> = ({
         <article ref={sheetRef} className={`academic-paper-sheet${columns === 2 ? ' is-two-col' : ''}`}>
           <header className="sheet-title-block">
             <div className="title-rule-thick" />
-            <h1 className="sheet-title">{effectiveTitle}</h1>
+            <h1 className="sheet-title">
+              {titleBlock?.type === 'heading' ? (
+                <PreviewAssets.Provider value={assetMap}>
+                  <InlineList
+                    nodes={titleBlock.children}
+                    parsed={parsed}
+                    bibMap={bibMap}
+                    bibliographyStyle={bibStyle}
+                  />
+                </PreviewAssets.Provider>
+              ) : (
+                effectiveTitle
+              )}
+            </h1>
             <div className="title-rule-thin" />
 
             {visibleAuthors.length > 0 && (

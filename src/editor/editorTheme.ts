@@ -25,7 +25,7 @@ export const reviseEditorTheme = EditorView.theme({
   },
   '.cm-content': {
     caretColor: 'var(--accent)',
-    padding: '0 0 180px 0',
+    padding: '0 0 36px 0',
     fontFamily: 'inherit',
     width: '100%',
     minWidth: '0',

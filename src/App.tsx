@@ -151,6 +151,7 @@ const AppShell: React.FC = () => {
   const [rawMode, setRawMode] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [modal, setModal] = useState<Modal | null>(null);
+  const [documentModalTab, setDocumentModalTab] = useState<'details' | 'bib' | 'figures' | 'history'>('details');
   const [toast, setToast] = useState<string | null>(null);
   const [systemDark, setSystemDark] = useState<boolean>(() =>
     typeof window !== 'undefined' && typeof window.matchMedia === 'function'
@@ -377,7 +378,13 @@ const AppShell: React.FC = () => {
   const openModal = useCallback((next: Modal, trigger?: HTMLElement) => {
     trigger?.focus();
     closeMenu(menuOpen && !trigger);
+    if (next === 'document') setDocumentModalTab('details');
     setModal(next);
+  }, [closeMenu, menuOpen]);
+  const openBibtexModal = useCallback(() => {
+    closeMenu(menuOpen);
+    setDocumentModalTab('bib');
+    setModal('document');
   }, [closeMenu, menuOpen]);
 
   const switchDocument = useCallback((id: string) => {
@@ -1183,12 +1190,15 @@ const AppShell: React.FC = () => {
               ref={editorRef}
               documentId={activeDoc.id}
               body={activeDoc.body}
+              metadata={activeDoc.metadata}
               bibliographyStyle={activeDoc.metadata.bibliographyStyle || 'authoryear'}
               bibEntries={bibEntries}
               assets={assets}
               fontSizePx={prefs.fontSizePx}
               rawMode={rawMode}
               onChangeBody={handleChangeBody}
+              onChangeMetadata={handleChangeMetadata}
+              onOpenBibtex={openBibtexModal}
               onDropImageFile={handleUploadAssetFile}
             />
           </SurfaceBoundary>
@@ -1225,6 +1235,7 @@ const AppShell: React.FC = () => {
               bibEntries={bibEntries}
               assets={assets}
               snapshots={snapshots}
+              initialTab={documentModalTab}
               onChangeMetadata={handleChangeMetadata}
               onChangeBibtex={handleChangeBibtex}
               onInsertCitation={(key) => {
