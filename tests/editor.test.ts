@@ -605,3 +605,123 @@ describe('editor state and attachments', () => {
     expect(props.onChangeBody).not.toHaveBeenCalled();
   });
 });
+
+describe('editor keyboard shortcuts', () => {
+  it('supports Cmd+Backspace (Cmd+Delete) to delete to line start, join lines, and delete selections', () => {
+    const { view } = mountEditor('First line\nSecond line');
+    select(view, view.state.doc.length);
+    // Delete to start of line 2
+    expect(fireEvent.keyDown(view.contentDOM, { key: 'Backspace', metaKey: true })).toBe(false);
+    expect(view.state.doc.toString()).toBe('First line\n');
+    expect(view.state.selection.main.head).toBe('First line\n'.length);
+
+    // At column 0, Cmd+Backspace joins with previous line
+    expect(fireEvent.keyDown(view.contentDOM, { key: 'Backspace', metaKey: true })).toBe(false);
+    expect(view.state.doc.toString()).toBe('First line');
+
+    // Shift+Cmd+Backspace also deletes to start of line
+    expect(fireEvent.keyDown(view.contentDOM, { key: 'Backspace', metaKey: true, shiftKey: true })).toBe(false);
+    expect(view.state.doc.toString()).toBe('');
+
+    // At start of document, still prevents default (no browser Back navigation)
+    expect(fireEvent.keyDown(view.contentDOM, { key: 'Backspace', metaKey: true })).toBe(false);
+  });
+
+  it('supports Cmd+Backspace on active selections and Cmd+Delete forward deletion', () => {
+    const { view } = mountEditor('alpha beta\ngamma delta');
+    select(view, 6, 10); // "beta"
+    fireEvent.keyDown(view.contentDOM, { key: 'Backspace', metaKey: true });
+    expect(view.state.doc.toString()).toBe('alpha \ngamma delta');
+
+    select(view, 0);
+    fireEvent.keyDown(view.contentDOM, { key: 'Delete', metaKey: true });
+    expect(view.state.doc.toString()).toBe('\ngamma delta');
+
+    // At end of empty line 1, Cmd+Delete joins with line 2
+    fireEvent.keyDown(view.contentDOM, { key: 'Delete', metaKey: true });
+    expect(view.state.doc.toString()).toBe('gamma delta');
+  });
+
+  it('supports word deletion (Alt/Ctrl + Backspace/Delete), Shift+Delete, and Cmd+Shift+K delete line', () => {
+    const { view } = mountEditor('one two three\nfour five');
+    select(view, 'one two three'.length);
+    fireEvent.keyDown(view.contentDOM, { key: 'Backspace', altKey: true });
+    expect(view.state.doc.toString()).toBe('one two \nfour five');
+
+    select(view, 0);
+    fireEvent.keyDown(view.contentDOM, { key: 'Delete', altKey: true });
+    expect(view.state.doc.toString()).toBe(' two \nfour five');
+
+    fireEvent.keyDown(view.contentDOM, { key: 'Delete', shiftKey: true });
+    expect(view.state.doc.toString()).toBe('two \nfour five');
+
+    fireEvent.keyDown(view.contentDOM, { key: 'K', code: 'KeyK', keyCode: 75, metaKey: true, shiftKey: true });
+    expect(view.state.doc.toString()).toBe('four five');
+  });
+
+  it('supports Cmd+Arrow navigation/selection and Cmd+A/Z/Shift+Z/F', () => {
+    const { view } = mountEditor('First line\nSecond line');
+    select(view, 3);
+    fireEvent.keyDown(view.contentDOM, { key: 'ArrowRight', metaKey: true });
+    expect(view.state.selection.main.head).toBe('First line'.length);
+
+    fireEvent.keyDown(view.contentDOM, { key: 'ArrowLeft', metaKey: true, shiftKey: true });
+    expect(view.state.selection.main).toMatchObject({ anchor: 'First line'.length, head: 0 });
+
+    fireEvent.keyDown(view.contentDOM, { key: 'ArrowDown', metaKey: true });
+    expect(view.state.selection.main.head).toBe(view.state.doc.length);
+
+    fireEvent.keyDown(view.contentDOM, { key: 'ArrowUp', metaKey: true });
+    expect(view.state.selection.main.head).toBe(0);
+
+    fireEvent.keyDown(view.contentDOM, { key: 'a', code: 'KeyA', keyCode: 65, metaKey: true });
+    expect(view.state.selection.main).toMatchObject({ anchor: 0, head: view.state.doc.length });
+
+    view.dispatch({ changes: { from: 0, insert: 'X' }, userEvent: 'input.type' });
+    view.dispatch({ changes: { from: 0, insert: 'Y' }, userEvent: 'input.paste' });
+    expect(view.state.doc.toString()).toBe('YXFirst line\nSecond line');
+    fireEvent.keyDown(view.contentDOM, { key: 'z', code: 'KeyZ', keyCode: 90, metaKey: true });
+    expect(view.state.doc.toString()).toBe('XFirst line\nSecond line');
+    fireEvent.keyDown(view.contentDOM, { key: 'Z', code: 'KeyZ', keyCode: 90, metaKey: true, shiftKey: true });
+    expect(view.state.doc.toString()).toBe('YXFirst line\nSecond line');
+
+    fireEvent.keyDown(view.contentDOM, { key: 'f', code: 'KeyF', keyCode: 70, metaKey: true });
+    expect(view.dom.querySelector('.cm-search')).not.toBeNull();
+  });
+
+  it('toggles bold, italic, strikethrough, inline code, and inline math without clobbering nested markers', () => {
+    const { view } = mountEditor('hello world');
+    select(view, 0, 5); // "hello"
+
+    // Bold toggle on -> **hello**, then italic inside bold -> ***hello***, then unwrap both
+    fireEvent.keyDown(view.contentDOM, { key: 'b', code: 'KeyB', keyCode: 66, metaKey: true });
+    expect(view.state.doc.toString()).toBe('**hello** world');
+    fireEvent.keyDown(view.contentDOM, { key: 'i', code: 'KeyI', keyCode: 73, metaKey: true });
+    expect(view.state.doc.toString()).toBe('***hello*** world');
+    fireEvent.keyDown(view.contentDOM, { key: 'b', code: 'KeyB', keyCode: 66, metaKey: true });
+    expect(view.state.doc.toString()).toBe('*hello* world');
+    fireEvent.keyDown(view.contentDOM, { key: 'i', code: 'KeyI', keyCode: 73, metaKey: true });
+    expect(view.state.doc.toString()).toBe('hello world');
+
+    // Strikethrough & inline code toggle
+    fireEvent.keyDown(view.contentDOM, { key: 'X', code: 'KeyX', keyCode: 88, metaKey: true, shiftKey: true });
+    expect(view.state.doc.toString()).toBe('~~hello~~ world');
+    fireEvent.keyDown(view.contentDOM, { key: 'X', code: 'KeyX', keyCode: 88, metaKey: true, shiftKey: true });
+    expect(view.state.doc.toString()).toBe('hello world');
+
+    fireEvent.keyDown(view.contentDOM, { key: 'E', code: 'KeyE', keyCode: 69, metaKey: true, shiftKey: true });
+    expect(view.state.doc.toString()).toBe('`hello` world');
+    fireEvent.keyDown(view.contentDOM, { key: 'E', code: 'KeyE', keyCode: 69, metaKey: true, shiftKey: true });
+    expect(view.state.doc.toString()).toBe('hello world');
+
+    // Inline math toggle & display math insertion
+    fireEvent.keyDown(view.contentDOM, { key: 'm', code: 'KeyM', keyCode: 77, metaKey: true });
+    expect(view.state.doc.toString()).toBe('$hello$ world');
+    fireEvent.keyDown(view.contentDOM, { key: 'm', code: 'KeyM', keyCode: 77, metaKey: true });
+    expect(view.state.doc.toString()).toBe('hello world');
+
+    select(view, view.state.doc.length);
+    fireEvent.keyDown(view.contentDOM, { key: 'M', code: 'KeyM', keyCode: 77, metaKey: true, shiftKey: true });
+    expect(view.state.doc.toString()).toBe('hello world\n$$\n\n$$\n');
+  });
+});

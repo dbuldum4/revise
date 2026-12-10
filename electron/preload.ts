@@ -20,6 +20,8 @@ contextBridge.exposeInMainWorld('reviseDesktop', {
     filters?: Array<{ name: string; extensions: string[] }>;
   }) => ipcRenderer.invoke('revise:open-file-dialog', options),
   printToPdf: (defaultName: string) => ipcRenderer.invoke('revise:print-to-pdf', defaultName),
+  nativeEdit: (command: 'undo' | 'redo' | 'selectAll') =>
+    ipcRenderer.invoke('revise:native-edit', command),
   onMenuAction: (callback: (action: string) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, action: string) => callback(action);
     ipcRenderer.on('revise:menu-action', listener);

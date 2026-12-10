@@ -8,9 +8,32 @@ import {
   keymap,
   placeholder,
 } from '@codemirror/view';
-import { defaultKeymap, history, historyKeymap, indentWithTab, isolateHistory } from '@codemirror/commands';
+import {
+  cursorDocEnd,
+  cursorDocStart,
+  cursorLineBoundaryLeft,
+  cursorLineBoundaryRight,
+  defaultKeymap,
+  deleteCharForward,
+  deleteGroupBackward,
+  deleteGroupForward,
+  deleteLine,
+  deleteLineBoundaryBackward,
+  deleteLineBoundaryForward,
+  history,
+  historyKeymap,
+  indentWithTab,
+  isolateHistory,
+  redo,
+  selectAll,
+  selectDocEnd,
+  selectDocStart,
+  selectLineBoundaryLeft,
+  selectLineBoundaryRight,
+  undo,
+} from '@codemirror/commands';
 import { markdown } from '@codemirror/lang-markdown';
-import { searchKeymap, highlightSelectionMatches } from '@codemirror/search';
+import { highlightSelectionMatches, openSearchPanel, searchKeymap } from '@codemirror/search';
 import type { BibEntry, LocalAsset } from '../types/document';
 import { createAcademicAutocomplete } from './latexAutocomplete';
 import { reviseEditorTheme, reviseHighlightStyle } from './editorTheme';
@@ -20,6 +43,10 @@ export interface ReviseEditorHandle {
   focus: () => void;
   insertSnippet: (snippet: string, cursorOffset?: number) => void;
   wrapSelection: (before: string, after: string, fallbackText?: string) => void;
+  undo: () => boolean;
+  redo: () => boolean;
+  selectAll: () => boolean;
+  openSearch: () => boolean;
 }
 
 interface ReviseEditorProps {
@@ -33,6 +60,177 @@ interface ReviseEditorProps {
   onChangeBody: (nextBody: string) => void;
   onDropImageFile: (file: File) => Promise<string | null>;
 }
+
+function countRunLeft(state: EditorState, pos: number, char: string): number {
+  let count = 0;
+  while (pos - count > 0 && state.sliceDoc(pos - count - 1, pos - count) === char) count++;
+  return count;
+}
+
+function countRunRight(state: EditorState, pos: number, char: string): number {
+  const len = state.doc.length;
+  let count = 0;
+  while (pos + count < len && state.sliceDoc(pos + count, pos + count + 1) === char) count++;
+  return count;
+}
+
+function isWrappedOutside(state: EditorState, from: number, to: number, before: string, after: string): boolean {
+  if (from < before.length || to + after.length > state.doc.length) return false;
+  if (state.sliceDoc(from - before.length, from) !== before || state.sliceDoc(to, to + after.length) !== after) {
+    return false;
+  }
+  if (before === '*' && after === '*') {
+    return countRunLeft(state, from, '*') % 2 === 1 && countRunRight(state, to, '*') % 2 === 1;
+  }
+  if (before === '$' && after === '$') {
+    return countRunLeft(state, from, '$') === 1 && countRunRight(state, to, '$') === 1;
+  }
+  return true;
+}
+
+function isWrappedInside(selected: string, before: string, after: string): boolean {
+  if (selected.length < before.length + after.length) return false;
+  if (!selected.startsWith(before) || !selected.endsWith(after)) return false;
+  if (before === '*' && after === '*') {
+    const left = selected.match(/^\*+/)![0].length;
+    const right = selected.match(/\*+$/)![0].length;
+    return left % 2 === 1 && right % 2 === 1;
+  }
+  if (before === '$' && after === '$') {
+    const left = selected.match(/^\$+/)![0].length;
+    const right = selected.match(/\$+$/)![0].length;
+    return left === 1 && right === 1;
+  }
+  return true;
+}
+
+function toggleWrapSelection(view: EditorView, before: string, after: string, fallbackText = ''): boolean {
+  const { state } = view;
+  const { from, to } = state.selection.main;
+  const selected = state.sliceDoc(from, to);
+
+  if (isWrappedOutside(state, from, to, before, after)) {
+    view.dispatch({
+      changes: [
+        { from: from - before.length, to: from, insert: '' },
+        { from: to, to: to + after.length, insert: '' },
+      ],
+      selection: {
+        anchor: from - before.length,
+        head: to - before.length,
+      },
+      scrollIntoView: true,
+      userEvent: 'input',
+    });
+    view.focus();
+    return true;
+  }
+
+  if (selected && isWrappedInside(selected, before, after)) {
+    const inner = selected.slice(before.length, selected.length - after.length);
+    view.dispatch({
+      changes: { from, to, insert: inner },
+      selection: { anchor: from, head: from + inner.length },
+      scrollIntoView: true,
+      userEvent: 'input',
+    });
+    view.focus();
+    return true;
+  }
+
+  const content = selected || fallbackText;
+  const insert = `${before}${content}${after}`;
+  view.dispatch({
+    changes: { from, to, insert },
+    selection: {
+      anchor: from + before.length,
+      head: from + before.length + content.length,
+    },
+    scrollIntoView: true,
+    userEvent: 'input',
+  });
+  view.focus();
+  return true;
+}
+
+const editorShortcutsKeymap = keymap.of([
+  // Deletion shortcuts (macOS Cmd+Delete / Cmd+Fn+Delete / Opt+Delete, plus Shift variants & cross-platform Meta support)
+  {
+    key: 'Cmd-Backspace',
+    run: deleteLineBoundaryBackward,
+    shift: deleteLineBoundaryBackward,
+    preventDefault: true,
+  },
+  {
+    key: 'Cmd-Delete',
+    run: deleteLineBoundaryForward,
+    shift: deleteLineBoundaryForward,
+    preventDefault: true,
+  },
+  {
+    key: 'Alt-Backspace',
+    run: deleteGroupBackward,
+    shift: deleteGroupBackward,
+    preventDefault: true,
+  },
+  {
+    key: 'Alt-Delete',
+    run: deleteGroupForward,
+    shift: deleteGroupForward,
+    preventDefault: true,
+  },
+  {
+    key: 'Mod-Backspace',
+    mac: 'Alt-Backspace',
+    run: deleteGroupBackward,
+    shift: deleteGroupBackward,
+    preventDefault: true,
+  },
+  {
+    key: 'Mod-Delete',
+    mac: 'Alt-Delete',
+    run: deleteGroupForward,
+    shift: deleteGroupForward,
+    preventDefault: true,
+  },
+  {
+    key: 'Shift-Delete',
+    run: deleteCharForward,
+    preventDefault: true,
+  },
+  // macOS Cmd+Arrow navigation & selection (works on both macOS and Meta-key keyboards)
+  {
+    key: 'Cmd-ArrowLeft',
+    run: cursorLineBoundaryLeft,
+    shift: selectLineBoundaryLeft,
+    preventDefault: true,
+  },
+  {
+    key: 'Cmd-ArrowRight',
+    run: cursorLineBoundaryRight,
+    shift: selectLineBoundaryRight,
+    preventDefault: true,
+  },
+  {
+    key: 'Cmd-ArrowUp',
+    run: cursorDocStart,
+    shift: selectDocStart,
+    preventDefault: true,
+  },
+  {
+    key: 'Cmd-ArrowDown',
+    run: cursorDocEnd,
+    shift: selectDocEnd,
+    preventDefault: true,
+  },
+  // Core editing shortcuts with Meta/Cmd on all platforms (plus Ctrl+Shift+Z redo on Windows)
+  { key: 'Cmd-a', run: selectAll, preventDefault: true },
+  { key: 'Cmd-z', run: undo, preventDefault: true },
+  { key: 'Cmd-Shift-z', run: redo, preventDefault: true },
+  { key: 'Mod-Shift-z', run: redo, preventDefault: true },
+  { key: 'Cmd-f', run: openSearchPanel, preventDefault: true },
+  { key: 'Cmd-Shift-k', run: deleteLine, preventDefault: true },
+]);
 
 const mountedExtensions = new Compartment();
 const editorCache = new Map<string, {
@@ -110,17 +308,7 @@ export const ReviseEditor = React.forwardRef<ReviseEditorHandle, ReviseEditorPro
     const wrapSelectionCmd = (before: string, after: string, fallbackText = '') => {
       const view = viewRef.current;
       if (!view) return;
-      const { from, to } = view.state.selection.main;
-      const selected = view.state.sliceDoc(from, to) || fallbackText;
-      const insert = `${before}${selected}${after}`;
-      view.dispatch({
-        changes: { from, to, insert },
-        selection: {
-          anchor: from + before.length,
-          head: from + before.length + selected.length,
-        },
-      });
-      view.focus();
+      toggleWrapSelection(view, before, after, fallbackText);
     };
 
     const insertSnippetCmd = (snippet: string, cursorOffset?: number) => {
@@ -132,6 +320,8 @@ export const ReviseEditor = React.forwardRef<ReviseEditorHandle, ReviseEditorPro
       view.dispatch({
         changes: { from, to, insert: snippet },
         selection: { anchor },
+        scrollIntoView: true,
+        userEvent: 'input',
       });
       view.focus();
     };
@@ -140,6 +330,32 @@ export const ReviseEditor = React.forwardRef<ReviseEditorHandle, ReviseEditorPro
       focus: () => viewRef.current?.focus(),
       insertSnippet: insertSnippetCmd,
       wrapSelection: wrapSelectionCmd,
+      undo: () => {
+        const view = viewRef.current;
+        if (!view) return false;
+        const ok = undo(view);
+        view.focus();
+        return ok;
+      },
+      redo: () => {
+        const view = viewRef.current;
+        if (!view) return false;
+        const ok = redo(view);
+        view.focus();
+        return ok;
+      },
+      selectAll: () => {
+        const view = viewRef.current;
+        if (!view) return false;
+        const ok = selectAll(view);
+        view.focus();
+        return ok;
+      },
+      openSearch: () => {
+        const view = viewRef.current;
+        if (!view) return false;
+        return openSearchPanel(view);
+      },
     }));
 
     useLayoutEffect(() => {
@@ -189,35 +405,29 @@ export const ReviseEditor = React.forwardRef<ReviseEditorHandle, ReviseEditorPro
         }
       }
 
+      const toggleBold = (view: EditorView) => toggleWrapSelection(view, '**', '**', 'bold');
+      const toggleItalic = (view: EditorView) => toggleWrapSelection(view, '*', '*', 'emphasis');
+      const toggleStrike = (view: EditorView) => toggleWrapSelection(view, '~~', '~~', 'strikethrough');
+      const toggleCode = (view: EditorView) => toggleWrapSelection(view, '`', '`', 'code');
+      const toggleInlineMath = (view: EditorView) => toggleWrapSelection(view, '$', '$', 'x');
+      const insertDisplayMath = () => {
+        insertSnippetCmd('\n$$\n\n$$\n', 4);
+        return true;
+      };
+
       const formatKeymap = keymap.of([
-        {
-          key: 'Mod-b',
-          run: () => {
-            wrapSelectionCmd('**', '**', 'bold');
-            return true;
-          },
-        },
-        {
-          key: 'Mod-i',
-          run: () => {
-            wrapSelectionCmd('*', '*', 'emphasis');
-            return true;
-          },
-        },
-        {
-          key: 'Mod-m',
-          run: () => {
-            wrapSelectionCmd('$', '$', 'x');
-            return true;
-          },
-        },
-        {
-          key: 'Mod-Shift-m',
-          run: () => {
-            insertSnippetCmd('\n$$\n\n$$\n', 4);
-            return true;
-          },
-        },
+        { key: 'Mod-b', run: toggleBold, preventDefault: true },
+        { key: 'Cmd-b', run: toggleBold, preventDefault: true },
+        { key: 'Mod-i', run: toggleItalic, preventDefault: true },
+        { key: 'Cmd-i', run: toggleItalic, preventDefault: true },
+        { key: 'Mod-Shift-x', run: toggleStrike, preventDefault: true },
+        { key: 'Cmd-Shift-x', run: toggleStrike, preventDefault: true },
+        { key: 'Mod-Shift-e', run: toggleCode, preventDefault: true },
+        { key: 'Cmd-Shift-e', run: toggleCode, preventDefault: true },
+        { key: 'Mod-m', run: toggleInlineMath, preventDefault: true },
+        { key: 'Cmd-m', run: toggleInlineMath, preventDefault: true },
+        { key: 'Mod-Shift-m', run: insertDisplayMath, preventDefault: true },
+        { key: 'Cmd-Shift-m', run: insertDisplayMath, preventDefault: true },
       ]);
 
       const extensions = [
@@ -283,6 +493,7 @@ export const ReviseEditor = React.forwardRef<ReviseEditorHandle, ReviseEditorPro
             reviseHighlightStyle,
             createLivePreviewExtension(previewContext),
             mountedExtensions.of(extensions),
+            editorShortcutsKeymap,
             keymap.of([indentWithTab, ...defaultKeymap, ...historyKeymap, ...searchKeymap]),
             placeholder('# Title\n\nStart writing with $math$, $$equations$$, and [@citations]…'),
           ],

@@ -120,6 +120,7 @@ export interface ReviseDesktopAPI {
     filters?: Array<{ name: string; extensions: string[] }>;
   }) => Promise<{ name: string; content: string; filePath: string } | null>;
   printToPdf: (defaultName: string) => Promise<{ saved: boolean; filePath?: string }>;
+  nativeEdit?: (command: 'undo' | 'redo' | 'selectAll') => Promise<void>;
   onMenuAction: (callback: (action: string) => void) => () => void;
 }
 
