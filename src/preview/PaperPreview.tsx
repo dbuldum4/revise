@@ -34,7 +34,7 @@ export function fitPrintEquations(sheet: HTMLElement) {
     let tagWidth = 0;
     for (const part of html.children) {
       const bounds = part.getBoundingClientRect();
-      if (part.classList.contains('tag')) tagWidth = bounds.width;
+      if (part.classList.contains('katex-tag') || part.classList.contains('tag')) tagWidth = bounds.width;
       else {
         left = Math.min(left, bounds.left);
         right = Math.max(right, bounds.right);

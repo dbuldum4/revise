@@ -431,7 +431,7 @@ describe('Revise App end-to-end UI integration', () => {
     const formula = document.querySelector<HTMLElement>('.pv-math-formula')!;
     const math = formula.querySelector<HTMLElement>('.katex')!;
     math.style.fontSize = '20px';
-    for (const base of formula.querySelectorAll('.katex-html > .base')) {
+    for (const base of formula.querySelectorAll('.katex-html > .katex-base, .katex-html > .base')) {
       vi.spyOn(base, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 480, 20));
     }
     let finishFonts!: () => void;
